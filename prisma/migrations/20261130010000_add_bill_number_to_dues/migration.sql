@@ -1,0 +1,2 @@
+-- AddColumn
+ALTER TABLE "dues" ADD COLUMN IF NOT EXISTS "billNumber" INTEGER;

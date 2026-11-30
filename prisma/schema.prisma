@@ -178,6 +178,7 @@ model Due {
   paidDate    DateTime?
   paidAmount  Decimal?  @db.Decimal(12, 2)
   paymentMethod PaymentMethod?
+  billNumber  Int?      // Manual bill number per due, editable
   remarks     String?
   createdAt   DateTime  @default(now())
 

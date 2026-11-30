@@ -117,5 +117,26 @@ async function deleteLoan(req, res, next) {
   }
 }
 
-module.exports = { createLoan, updateLoan, getLoan, listLoans, closeLoan, batchCloseLoans, repayPrincipal, nextLoanNumber, deleteLoan };
+async function nextBillNumber(req, res, next) {
+  try {
+    const number = await loanService.getNextBillNumber();
+    return ApiResponse.success(res, { data: { billNumber: number } });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateDueBillNumber(req, res, next) {
+  try {
+    const { dueId } = req.params;
+    const { billNumber } = req.body;
+    const due = await loanService.updateDueBillNumber(dueId, billNumber);
+    if (req.audit) await req.audit('UPDATE_DUE_BILL_NUMBER', 'Due', dueId, { billNumber });
+    return ApiResponse.success(res, { message: 'Bill number updated', data: due });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { createLoan, updateLoan, getLoan, listLoans, closeLoan, batchCloseLoans, repayPrincipal, nextLoanNumber, nextBillNumber, updateDueBillNumber, deleteLoan };
 

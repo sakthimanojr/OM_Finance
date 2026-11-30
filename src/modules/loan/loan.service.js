@@ -137,7 +137,17 @@ async function getLoanById(id) {
     where: { id },
     include: {
       customer: { select: { id: true, name: true, phone: true, email: true } },
-      dues: { orderBy: { dueNumber: 'asc' } },
+      dues: {
+        orderBy: { dueNumber: 'asc' },
+        include: {
+          payments: {
+            where: { status: 'SUCCESS' },
+            orderBy: { paidAt: 'desc' },
+            take: 1,
+            include: { receipt: true },
+          },
+        },
+      },
     },
   });
   if (!loan) throw ApiError.notFound('Loan not found');
@@ -681,5 +691,22 @@ async function deleteLoan(id) {
   });
 }
 
-module.exports = { createLoan, updateLoan, getLoanById, listLoans, closeLoan, settleAndCloseLoans, repayPrincipal, getNextLoanNumber, deleteLoan };
+/// Returns the next suggested bill number (max existing billNumber on dues + 1).
+async function getNextBillNumber() {
+  const result = await prisma.due.aggregate({ _max: { billNumber: true } });
+  const maxNum = result._max.billNumber || 0;
+  return maxNum + 1;
+}
+
+/// Updates the billNumber on a specific due (admin-editable).
+async function updateDueBillNumber(dueId, billNumber) {
+  const due = await prisma.due.findUnique({ where: { id: dueId } });
+  if (!due) throw ApiError.notFound('Due not found');
+  return prisma.due.update({
+    where: { id: dueId },
+    data: { billNumber: billNumber !== null ? parseInt(billNumber, 10) : null },
+  });
+}
+
+module.exports = { createLoan, updateLoan, getLoanById, listLoans, closeLoan, settleAndCloseLoans, repayPrincipal, getNextLoanNumber, getNextBillNumber, updateDueBillNumber, deleteLoan };
 
