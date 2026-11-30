@@ -53,18 +53,33 @@ async function createLoan(payload) {
   }
 
   if (!customer) throw ApiError.notFound('Customer details required or customer not found');
-  if (customer.status !== 'ACTIVE') throw ApiError.badRequest('Customer is not active');
-  payload.customerId = customer.id;
 
-  // If customer already existed and an explicit password was given, update user password
-  if (customer.userId && payload.customer && payload.customer.password && String(payload.customer.password).trim().length > 0) {
-    const rawPassword = String(payload.customer.password).trim();
-    const passwordHash = await bcrypt.hash(rawPassword, 10);
+  // Each loan is independent — always ensure customer and user are ACTIVE for new loans.
+  // Also update customer profile if fresh details were provided in this form.
+  const customerUpdate = { status: 'ACTIVE' };
+  if (payload.customer?.name) customerUpdate.name = payload.customer.name;
+  if (payload.customer?.fatherName !== undefined) customerUpdate.fatherName = payload.customer.fatherName;
+  if (payload.customer?.address !== undefined) customerUpdate.address = payload.customer.address;
+  if (payload.customer?.guarantorName !== undefined) customerUpdate.guarantorName = payload.customer.guarantorName;
+  if (payload.customer?.guarantorPhone !== undefined) customerUpdate.guarantorPhone = payload.customer.guarantorPhone;
+
+  customer = await prisma.customer.update({
+    where: { id: customer.id },
+    data: customerUpdate,
+  });
+
+  if (customer.userId) {
+    const userUpdate = { isActive: true };
+    if (payload.customer?.password && String(payload.customer.password).trim().length > 0) {
+      userUpdate.passwordHash = await bcrypt.hash(String(payload.customer.password).trim(), 10);
+    }
     await prisma.user.update({
       where: { id: customer.userId },
-      data: { passwordHash },
+      data: userUpdate,
     }).catch(() => {});
   }
+
+  payload.customerId = customer.id;
 
   // Loan number is already validated and trimmed above
 
