@@ -89,4 +89,50 @@ async function getClosedLoan(id) {
   return closedLoan;
 }
 
-module.exports = { createSnapshot, listClosedLoans, getClosedLoan };
+async function deleteClosedLoan(id) {
+  const closedLoan = await prisma.closedLoan.findFirst({
+    where: {
+      OR: [{ id }, { loanId: id }, { loanNumber: id }],
+    },
+  });
+  if (!closedLoan) throw ApiError.notFound('Closed loan not found');
+
+  return prisma.$transaction(async (tx) => {
+    // 1. Delete from closed_loans
+    await tx.closedLoan.delete({ where: { id: closedLoan.id } });
+
+    // 2. Also clean up any lingering loan record matching this loanId or loanNumber
+    const matchConditions = [{ id: closedLoan.loanId }];
+    if (closedLoan.loanNumber) {
+      matchConditions.push({ loanNumber: closedLoan.loanNumber });
+    }
+
+    const loan = await tx.loan.findFirst({
+      where: {
+        OR: matchConditions,
+      },
+      include: { dues: { select: { id: true } } },
+    });
+
+    if (loan) {
+      const dueIds = loan.dues.map((d) => d.id);
+      const payments = await tx.payment.findMany({
+        where: {
+          OR: [{ loanId: loan.id }, { dueId: { in: dueIds } }],
+        },
+        select: { id: true },
+      });
+      const paymentIds = payments.map((p) => p.id);
+      if (paymentIds.length > 0) {
+        await tx.receipt.deleteMany({ where: { paymentId: { in: paymentIds } } });
+        await tx.payment.deleteMany({ where: { id: { in: paymentIds } } });
+      }
+      await tx.due.deleteMany({ where: { loanId: loan.id } });
+      await tx.loan.delete({ where: { id: loan.id } });
+    }
+
+    return { success: true, message: 'Closed loan deleted successfully' };
+  });
+}
+
+module.exports = { createSnapshot, listClosedLoans, getClosedLoan, deleteClosedLoan };

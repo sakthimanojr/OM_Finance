@@ -22,4 +22,13 @@ async function getClosedLoan(req, res, next) {
   }
 }
 
-module.exports = { listClosedLoans, getClosedLoan };
+async function deleteClosedLoan(req, res, next) {
+  try {
+    const result = await closedLoanService.deleteClosedLoan(req.params.id);
+    return ApiResponse.success(res, { message: 'Closed loan deleted successfully', data: result });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { listClosedLoans, getClosedLoan, deleteClosedLoan };
