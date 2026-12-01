@@ -8,17 +8,32 @@ const highValueCalc = require('./calculators/highValueLoan.calculator');
 const { round2 } = require('../../utils/currencyFormatter');
 const dateHelper = require('../../utils/dateHelper');
 
+function normalizeLoanNumber(val) {
+  return String(val || '').replace(/[\s-]+/g, '').toLowerCase();
+}
+
+function applyLoanBorrower(loan) {
+  if (!loan) return loan;
+  if (loan.customer) {
+    if (loan.borrowerName) loan.customer.name = loan.borrowerName;
+    if (loan.borrowerPhone) loan.customer.phone = loan.borrowerPhone;
+  }
+  return loan;
+}
+
 async function createLoan(payload) {
   // 0. Loan number is strictly required — never allow creating loans without loan number
   if (!payload.loanNumber || !String(payload.loanNumber).trim()) {
     throw ApiError.badRequest('Loan number is required to create a loan');
   }
   payload.loanNumber = String(payload.loanNumber).trim();
-  const existingLoan = await prisma.loan.findFirst({
-    where: { loanNumber: { equals: payload.loanNumber, mode: 'insensitive' } },
-  });
+  const normalizedNew = normalizeLoanNumber(payload.loanNumber);
+  const allExistingNumbers = await prisma.loan.findMany({ select: { id: true, loanNumber: true } });
+  const existingLoan = allExistingNumbers.find(
+    (l) => l.loanNumber && normalizeLoanNumber(l.loanNumber) === normalizedNew
+  );
   if (existingLoan) {
-    throw ApiError.conflict(`A loan with loan number "${payload.loanNumber}" already exists`);
+    throw ApiError.conflict(`A loan with loan number "${existingLoan.loanNumber}" already exists`);
   }
 
   // Clean up any orphaned closed_loans snapshots for this loanNumber whose Loan no longer exists
@@ -69,14 +84,17 @@ async function createLoan(payload) {
 
   if (!customer) throw ApiError.notFound('Customer details required or customer not found');
 
-  // Each loan is independent — always ensure customer and user are ACTIVE for new loans.
-  // Also update customer profile if fresh details were provided in this form.
+  // Each loan is independent — ensure customer and user are ACTIVE, but NEVER
+  // overwrite an existing customer's name/details if they already have other loans.
+  const existingLoansCount = await prisma.loan.count({ where: { customerId: customer.id } });
   const customerUpdate = { status: 'ACTIVE' };
-  if (payload.customer?.name) customerUpdate.name = payload.customer.name;
-  if (payload.customer?.fatherName !== undefined) customerUpdate.fatherName = payload.customer.fatherName;
-  if (payload.customer?.address !== undefined) customerUpdate.address = payload.customer.address;
-  if (payload.customer?.guarantorName !== undefined) customerUpdate.guarantorName = payload.customer.guarantorName;
-  if (payload.customer?.guarantorPhone !== undefined) customerUpdate.guarantorPhone = payload.customer.guarantorPhone;
+  if (existingLoansCount === 0) {
+    if (payload.customer?.name) customerUpdate.name = String(payload.customer.name).trim();
+    if (payload.customer?.fatherName !== undefined) customerUpdate.fatherName = payload.customer.fatherName;
+    if (payload.customer?.address !== undefined) customerUpdate.address = payload.customer.address;
+    if (payload.customer?.guarantorName !== undefined) customerUpdate.guarantorName = payload.customer.guarantorName;
+    if (payload.customer?.guarantorPhone !== undefined) customerUpdate.guarantorPhone = payload.customer.guarantorPhone;
+  }
 
   customer = await prisma.customer.update({
     where: { id: customer.id },
@@ -85,7 +103,7 @@ async function createLoan(payload) {
 
   if (customer.userId) {
     const userUpdate = { isActive: true };
-    if (payload.customer?.password && String(payload.customer.password).trim().length > 0) {
+    if (existingLoansCount === 0 && payload.customer?.password && String(payload.customer.password).trim().length > 0) {
       userUpdate.passwordHash = await bcrypt.hash(String(payload.customer.password).trim(), 10);
     }
     await prisma.user.update({
@@ -93,6 +111,9 @@ async function createLoan(payload) {
       data: userUpdate,
     }).catch(() => {});
   }
+
+  const loanBorrowerName = payload.customer?.name ? String(payload.customer.name).trim() : customer.name;
+  const loanBorrowerPhone = payload.customer?.phone ? String(payload.customer.phone).trim() : customer.phone;
 
   payload.customerId = customer.id;
 
@@ -132,6 +153,8 @@ async function createLoan(payload) {
       data: {
         customerId: payload.customerId,
         loanNumber: payload.loanNumber || null,
+        borrowerName: loanBorrowerName,
+        borrowerPhone: loanBorrowerPhone,
         type: payload.type,
         principal: payload.principal,
         interestRate: payload.interestRate,
@@ -206,7 +229,7 @@ async function getLoanById(id) {
     }
   }
 
-  return loan;
+  return applyLoanBorrower(loan);
 }
 
 async function listLoans({ customerId, status, type, page, limit }) {
@@ -266,6 +289,7 @@ async function listLoans({ customerId, status, type, page, limit }) {
         prisma.loan.update({ where: { id: loan.id }, data: { status: correctStatus } }).catch(() => {});
       }
     }
+    applyLoanBorrower(loan);
   }
 
   return { items, total, page, limit, totalPages: Math.ceil(total / limit) };
@@ -475,35 +499,41 @@ async function updateLoan(id, payload) {
   const metaUpdate = {};
   if (payload.loanNumber !== undefined && String(payload.loanNumber).trim()) {
     const newNumber = String(payload.loanNumber).trim();
-    const existing = await prisma.loan.findFirst({
-      where: {
-        loanNumber: { equals: newNumber, mode: 'insensitive' },
-        id: { not: realId },
-      },
-    });
-    if (existing) throw ApiError.conflict(`A loan with loan number "${newNumber}" already exists`);
+    const normalizedNew = normalizeLoanNumber(newNumber);
+    const allLoans = await prisma.loan.findMany({ select: { id: true, loanNumber: true } });
+    const existing = allLoans.find(
+      (l) => l.id !== realId && l.loanNumber && normalizeLoanNumber(l.loanNumber) === normalizedNew
+    );
+    if (existing) throw ApiError.conflict(`A loan with loan number "${existing.loanNumber}" already exists`);
     metaUpdate.loanNumber = newNumber;
   }
   if (payload.type !== undefined) metaUpdate.type = payload.type;
   if (payload.disbursementMethod !== undefined) metaUpdate.disbursementMethod = payload.disbursementMethod;
   if (payload.status !== undefined) metaUpdate.status = payload.status;
 
-  // ── Customer name / phone update ─────────────────────────────────────────
+  // ── Per-loan borrower name / phone update (isolated to THIS loan only) ───
   if (payload.customerName || payload.customerPhone) {
-    const customerData = {};
-    if (payload.customerName) customerData.name = String(payload.customerName).trim();
-    if (payload.customerPhone) customerData.phone = String(payload.customerPhone).trim();
-    await prisma.customer.update({ where: { id: loan.customerId }, data: customerData }).catch(() => {});
+    if (payload.customerName) metaUpdate.borrowerName = String(payload.customerName).trim();
+    if (payload.customerPhone) metaUpdate.borrowerPhone = String(payload.customerPhone).trim();
 
-    if (customerData.phone && loan.customer?.userId) {
-      const phoneConflict = await prisma.user.findFirst({
-        where: { phone: customerData.phone, id: { not: loan.customer.userId } },
-      });
-      if (!phoneConflict) {
-        await prisma.user.update({
-          where: { id: loan.customer.userId },
-          data: { phone: customerData.phone },
-        }).catch(() => {});
+    // Only sync the shared Customer/User row if this customer has no other loans
+    const loansForCustomer = await prisma.loan.count({ where: { customerId: loan.customerId } });
+    if (loansForCustomer <= 1) {
+      const customerData = {};
+      if (metaUpdate.borrowerName) customerData.name = metaUpdate.borrowerName;
+      if (metaUpdate.borrowerPhone) customerData.phone = metaUpdate.borrowerPhone;
+      await prisma.customer.update({ where: { id: loan.customerId }, data: customerData }).catch(() => {});
+
+      if (customerData.phone && loan.customer?.userId) {
+        const phoneConflict = await prisma.user.findFirst({
+          where: { phone: customerData.phone, id: { not: loan.customer.userId } },
+        });
+        if (!phoneConflict) {
+          await prisma.user.update({
+            where: { id: loan.customer.userId },
+            data: { phone: customerData.phone },
+          }).catch(() => {});
+        }
       }
     }
   }
@@ -522,8 +552,8 @@ async function updateLoan(id, payload) {
     const closedSync = {
       loanNumber: fresh.loanNumber,
       loanType: fresh.type,
-      customerName: fresh.customer?.name,
-      customerPhone: fresh.customer?.phone,
+      customerName: fresh.borrowerName || fresh.customer?.name,
+      customerPhone: fresh.borrowerPhone || fresh.customer?.phone,
       startDate: fresh.startDate,
       endDate: fresh.endDate,
       dueSchedule: fresh.dues.map((d) => ({

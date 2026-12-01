@@ -148,6 +148,8 @@ async function listCustomers({ search, status, page, limit }) {
   if (search) {
     where.OR = [
       { loanNumber: { contains: search, mode: 'insensitive' } },
+      { borrowerName: { contains: search, mode: 'insensitive' } },
+      { borrowerPhone: { contains: search } },
       { customer: { name: { contains: search, mode: 'insensitive' } } },
       { customer: { phone: { contains: search } } },
       { customer: { email: { contains: search, mode: 'insensitive' } } },
@@ -213,6 +215,8 @@ async function listCustomers({ search, status, page, limit }) {
     const { aadhaarEncrypted, panEncrypted, ...custRest } = loan.customer;
     mapped.push({
       ...custRest,
+      name: loan.borrowerName || custRest.name,
+      phone: loan.borrowerPhone || custRest.phone,
       status: effectiveStatus,
       pan: panEncrypted ? decrypt(panEncrypted) : null,
       loans: [

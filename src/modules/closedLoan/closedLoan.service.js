@@ -28,8 +28,8 @@ async function createSnapshot(loanId) {
     data: {
       loanId: loan.id,
       customerId: loan.customerId,
-      customerName: loan.customer.name,
-      customerPhone: loan.customer.phone,
+      customerName: loan.borrowerName || loan.customer.name,
+      customerPhone: loan.borrowerPhone || loan.customer.phone,
       loanType: loan.type,
       loanNumber: loan.loanNumber || null,
       principal: loan.principal,

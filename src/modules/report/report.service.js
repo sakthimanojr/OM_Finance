@@ -32,8 +32,8 @@ async function collectionsReport(fromDate, toDate) {
   payments.forEach((p) => {
     sheet.addRow({
       date: p.paidAt ? p.paidAt.toLocaleDateString('en-IN') : '',
-      customer: p.customer.name,
-      phone: p.customer.phone,
+      customer: p.loan?.borrowerName || p.customer.name,
+      phone: p.loan?.borrowerPhone || p.customer.phone,
       loanType: p.loan.type,
       dueNumber: p.due.dueNumber,
       amount: Number(p.amount),
@@ -69,7 +69,7 @@ async function loanPortfolioReport() {
   loans.forEach((loan) => {
     sheet.addRow({
       id: loan.id,
-      customer: loan.customer.name,
+      customer: loan.borrowerName || loan.customer.name,
       type: loan.type,
       principal: Number(loan.principal),
       disbursed: Number(loan.disbursedAmount),
@@ -108,8 +108,8 @@ async function overdueReport() {
   dues.forEach((due) => {
     const daysOverdue = Math.floor((now - new Date(due.dueDate)) / (1000 * 60 * 60 * 24));
     sheet.addRow({
-      customer: due.loan.customer.name,
-      phone: due.loan.customer.phone,
+      customer: due.loan.borrowerName || due.loan.customer.name,
+      phone: due.loan.borrowerPhone || due.loan.customer.phone,
       loanType: due.loan.type,
       dueNumber: due.dueNumber,
       dueDate: due.dueDate.toLocaleDateString('en-IN'),
@@ -134,7 +134,7 @@ async function monthlyCollections() {
     where: { status: 'SUCCESS' },
     include: {
       customer: { select: { id: true, name: true, phone: true } },
-      loan: { select: { loanNumber: true, type: true } },
+      loan: { select: { loanNumber: true, type: true, borrowerName: true, borrowerPhone: true } },
       due: { select: { dueNumber: true } },
     },
     orderBy: { paidAt: 'asc' },
@@ -150,8 +150,8 @@ async function monthlyCollections() {
     monthMap[key].payments.push({
       id: p.id,
       date: p.paidAt,
-      customerName: p.customer.name,
-      customerPhone: p.customer.phone,
+      customerName: p.loan?.borrowerName || p.customer.name,
+      customerPhone: p.loan?.borrowerPhone || p.customer.phone,
       loanNumber: p.loan.loanNumber,
       loanType: p.loan.type,
       dueNumber: p.due.dueNumber,
@@ -187,8 +187,8 @@ async function loanPortfolioJson() {
     return {
       id: l.id,
       loanNumber: l.loanNumber,
-      customerName: l.customer.name,
-      customerPhone: l.customer.phone,
+      customerName: l.borrowerName || l.customer.name,
+      customerPhone: l.borrowerPhone || l.customer.phone,
       customerId: l.customer.id,
       type: l.type,
       principal: Number(l.principal),
@@ -224,6 +224,7 @@ async function interestProfitSummary() {
   const loans = await prisma.loan.findMany({
     select: {
       loanNumber: true,
+      borrowerName: true,
       type: true,
       principal: true,
       disbursedAmount: true,
@@ -256,7 +257,7 @@ async function interestProfitSummary() {
 
     return {
       loanNumber: l.loanNumber,
-      customerName: l.customer.name,
+      customerName: l.borrowerName || l.customer.name,
       type: l.type,
       interestRate: Number(l.interestRate),
       disbursedAmount: disbursed,
@@ -293,6 +294,8 @@ async function overdueDetailJson() {
       loan: {
         select: {
           loanNumber: true,
+          borrowerName: true,
+          borrowerPhone: true,
           type: true,
           customer: { select: { id: true, name: true, phone: true } },
         },
@@ -309,8 +312,8 @@ async function overdueDetailJson() {
     if (!customerMap[cid]) {
       customerMap[cid] = {
         customerId: cid,
-        customerName: due.loan.customer.name,
-        customerPhone: due.loan.customer.phone,
+        customerName: due.loan.borrowerName || due.loan.customer.name,
+        customerPhone: due.loan.borrowerPhone || due.loan.customer.phone,
         totalOverdueAmount: 0,
         missedDuesCount: 0,
         maxDaysOverdue: 0,
@@ -342,6 +345,8 @@ async function disbursementSummary() {
   const loans = await prisma.loan.findMany({
     select: {
       loanNumber: true,
+      borrowerName: true,
+      borrowerPhone: true,
       type: true,
       principal: true,
       disbursedAmount: true,
@@ -363,8 +368,8 @@ async function disbursementSummary() {
     monthMap[key].byType[l.type].amount += Number(l.disbursedAmount);
     monthMap[key].loans.push({
       loanNumber: l.loanNumber,
-      customerName: l.customer.name,
-      customerPhone: l.customer.phone,
+      customerName: l.borrowerName || l.customer.name,
+      customerPhone: l.borrowerPhone || l.customer.phone,
       type: l.type,
       disbursedAmount: Number(l.disbursedAmount),
       status: l.status,

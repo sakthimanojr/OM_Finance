@@ -1,6 +1,14 @@
 const prisma = require('../../config/database');
 const ApiError = require('../../utils/apiError');
 
+function applyDueLoanBorrower(due) {
+  if (due?.loan?.customer) {
+    if (due.loan.borrowerName) due.loan.customer.name = due.loan.borrowerName;
+    if (due.loan.borrowerPhone) due.loan.customer.phone = due.loan.borrowerPhone;
+  }
+  return due;
+}
+
 async function listDues({ loanId, customerId, status, fromDate, toDate, page = 1, limit = 20 }) {
   page = parseInt(page, 10) || 1;
   limit = parseInt(limit, 10) || 20;
@@ -25,7 +33,7 @@ async function listDues({ loanId, customerId, status, fromDate, toDate, page = 1
     prisma.due.count({ where }),
   ]);
 
-  return { items, total, page, limit, totalPages: Math.ceil(total / limit) };
+  return { items: items.map(applyDueLoanBorrower), total, page, limit, totalPages: Math.ceil(total / limit) };
 }
 
 async function getUpcoming(days = 7) {
@@ -33,17 +41,18 @@ async function getUpcoming(days = 7) {
   const future = new Date();
   future.setDate(now.getDate() + days);
 
-  return prisma.due.findMany({
+  const dues = await prisma.due.findMany({
     where: { status: 'PENDING', dueDate: { gte: now, lte: future } },
     include: { loan: { include: { customer: true } } },
     orderBy: { dueDate: 'asc' },
   });
+  return dues.map(applyDueLoanBorrower);
 }
 
 async function getOverdue() {
   const now = new Date();
   const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  return prisma.due.findMany({
+  const dues = await prisma.due.findMany({
     where: {
       status: { in: ['PENDING', 'MISSED'] },
       dueDate: { lt: startOfDay },
@@ -51,6 +60,7 @@ async function getOverdue() {
     include: { loan: { include: { customer: true } } },
     orderBy: { loan: { loanNumber: 'asc' } },
   });
+  return dues.map(applyDueLoanBorrower);
 }
 
 async function getDueById(id) {
@@ -59,7 +69,7 @@ async function getDueById(id) {
     include: { loan: { include: { customer: true } } },
   });
   if (!due) throw ApiError.notFound('Due not found');
-  return due;
+  return applyDueLoanBorrower(due);
 }
 
 /**
@@ -122,7 +132,7 @@ async function getTodaysDues() {
   const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
 
-  return prisma.due.findMany({
+  const dues = await prisma.due.findMany({
     where: {
       status: { in: ['PENDING', 'MISSED'] },
       dueDate: { gte: startOfDay, lte: endOfDay },
@@ -130,6 +140,7 @@ async function getTodaysDues() {
     include: { loan: { include: { customer: { select: { id: true, name: true, phone: true } } } } },
     orderBy: { loan: { loanNumber: 'asc' } },
   });
+  return dues.map(applyDueLoanBorrower);
 }
 
 /**
@@ -152,14 +163,15 @@ async function getDuesByCustomer() {
   // Group by loan so every loan appears individually even if phone/name matches
   const grouped = {};
   for (const due of dues) {
+    applyDueLoanBorrower(due);
     const loan = due.loan;
     const customer = loan?.customer;
     if (!loan || !customer) continue;
     if (!grouped[loan.id]) {
       grouped[loan.id] = {
         customerId: customer.id,
-        customerName: customer.name,
-        customerPhone: customer.phone,
+        customerName: loan.borrowerName || customer.name,
+        customerPhone: loan.borrowerPhone || customer.phone,
         loanId: loan.id,
         loanNumber: loan.loanNumber || null,
         pendingCount: 0,

@@ -15,19 +15,33 @@ const server = app.listen(env.PORT, '0.0.0.0', () => {
   scheduleOverdueCheckerJob();
   scheduleBackupJob();
 
-  // Auto-ensure required columns exist on startup
-  prisma.$executeRawUnsafe('ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "canEdit" BOOLEAN DEFAULT false;').catch((err) => {
-    logger.warn(`canEdit column check warning: ${err.message}`);
-  });
-  prisma.$executeRawUnsafe('ALTER TABLE "dues" ADD COLUMN IF NOT EXISTS "billNumber" INTEGER;').catch((err) => {
-    logger.warn(`billNumber column check warning: ${err.message}`);
-  });
-
-  // Auto-cleanup any invalid loans without numbers or customers with no loans
-  const { cleanupInvalidLoans } = require('./modules/admin/admin.service');
-  cleanupInvalidLoans()
+  // Auto-ensure required columns exist before startup cleanup runs
+  Promise.all([
+    prisma.$executeRawUnsafe('ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "canEdit" BOOLEAN DEFAULT false;'),
+    prisma.$executeRawUnsafe('ALTER TABLE "dues" ADD COLUMN IF NOT EXISTS "billNumber" INTEGER;'),
+    prisma.$executeRawUnsafe('ALTER TABLE "loans" ADD COLUMN IF NOT EXISTS "borrowerName" TEXT;'),
+    prisma.$executeRawUnsafe('ALTER TABLE "loans" ADD COLUMN IF NOT EXISTS "borrowerPhone" TEXT;'),
+  ])
+    .then(() =>
+      prisma.$executeRawUnsafe(`
+        UPDATE "loans" l
+        SET
+          "borrowerName" = COALESCE(l."borrowerName", c."name"),
+          "borrowerPhone" = COALESCE(l."borrowerPhone", c."phone")
+        FROM "customers" c
+        WHERE l."customerId" = c."id"
+          AND (l."borrowerName" IS NULL OR l."borrowerPhone" IS NULL);
+      `)
+    )
+    .catch((err) => {
+      logger.warn(`Column check warning: ${err.message}`);
+    })
+    .then(() => {
+      const { cleanupInvalidLoans } = require('./modules/admin/admin.service');
+      return cleanupInvalidLoans();
+    })
     .then((res) => {
-      if (res.deletedLoansCount > 0 || res.deletedCustomersCount > 0) {
+      if (res && (res.deletedLoansCount > 0 || res.deletedCustomersCount > 0)) {
         logger.info(`Startup cleanup: removed ${res.deletedLoansCount} invalid loans and ${res.deletedCustomersCount} orphaned customers`);
       }
     })
