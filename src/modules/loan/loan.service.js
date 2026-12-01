@@ -6,6 +6,7 @@ const weeklyCalc = require('./calculators/weeklyLoan.calculator');
 const monthlyCalc = require('./calculators/monthlyEmiLoan.calculator');
 const highValueCalc = require('./calculators/highValueLoan.calculator');
 const { round2 } = require('../../utils/currencyFormatter');
+const dateHelper = require('../../utils/dateHelper');
 
 async function createLoan(payload) {
   // 0. Loan number is strictly required — never allow creating loans without loan number
@@ -507,14 +508,34 @@ async function updateLoan(id, payload) {
     }
   }
 
-  // Helper to sync ClosedLoan snapshot whenever metadata changes
+  // Helper to sync ClosedLoan snapshot whenever metadata or schedule changes
   const syncClosedLoanSnapshot = async () => {
-    const closedSync = {};
-    if (metaUpdate.loanNumber) closedSync.loanNumber = metaUpdate.loanNumber;
-    if (metaUpdate.type) closedSync.loanType = metaUpdate.type;
-    if (payload.customerName) closedSync.customerName = String(payload.customerName).trim();
-    if (payload.customerPhone) closedSync.customerPhone = String(payload.customerPhone).trim();
-    if (Object.keys(closedSync).length === 0) return;
+    const fresh = await prisma.loan.findUnique({
+      where: { id: realId },
+      include: {
+        customer: { select: { name: true, phone: true } },
+        dues: { orderBy: { dueNumber: 'asc' } },
+      },
+    });
+    if (!fresh) return;
+
+    const closedSync = {
+      loanNumber: fresh.loanNumber,
+      loanType: fresh.type,
+      customerName: fresh.customer?.name,
+      customerPhone: fresh.customer?.phone,
+      startDate: fresh.startDate,
+      endDate: fresh.endDate,
+      dueSchedule: fresh.dues.map((d) => ({
+        dueNumber: d.dueNumber,
+        dueDate: d.dueDate,
+        amount: d.amount,
+        status: d.status,
+        paidDate: d.paidDate,
+        paidAmount: d.paidAmount,
+        paymentMethod: d.paymentMethod,
+      })),
+    };
 
     const matchWhere = [{ loanId: realId }];
     if (oldLoanNumber) {
@@ -526,11 +547,38 @@ async function updateLoan(id, payload) {
     }).catch(() => {});
   };
 
-  // ── Allow editing metadata (e.g. loan number) on CLOSED / COMPLETED loans ─
-  if (['COMPLETED', 'CLOSED'].includes(loan.status) && payload.status !== 'ACTIVE') {
-    if (Object.keys(metaUpdate).length > 0) {
-      await prisma.loan.update({ where: { id: realId }, data: metaUpdate });
+  const calcDueDate = (typeStr, start, dueNum) => {
+    if (typeStr === 'MONTHLY' || typeStr === 'HIGH_VALUE') {
+      return dateHelper.addMonths(start, dueNum);
     }
+    return dateHelper.addWeeks(start, dueNum);
+  };
+
+  // ── Allow editing metadata / startDate on CLOSED / COMPLETED loans ───────
+  if (['COMPLETED', 'CLOSED'].includes(loan.status) && payload.status !== 'ACTIVE') {
+    await prisma.$transaction(async (tx) => {
+      const closedUpdate = { ...metaUpdate };
+      if (payload.startDate !== undefined) {
+        closedUpdate.startDate = newStartDate;
+        const sortedDues = [...loan.dues].sort((a, b) => a.dueNumber - b.dueNumber);
+        for (const d of sortedDues) {
+          await tx.due.update({
+            where: { id: d.id },
+            data: { dueDate: calcDueDate(loan.type, newStartDate, d.dueNumber) },
+          });
+        }
+        if (sortedDues.length > 0 && loan.type !== 'HIGH_VALUE') {
+          closedUpdate.endDate = calcDueDate(
+            loan.type,
+            newStartDate,
+            sortedDues[sortedDues.length - 1].dueNumber
+          );
+        }
+      }
+      if (Object.keys(closedUpdate).length > 0) {
+        await tx.loan.update({ where: { id: realId }, data: closedUpdate });
+      }
+    }, { timeout: 20000 });
     await syncClosedLoanSnapshot();
     return getLoanById(realId);
   }
@@ -579,7 +627,8 @@ async function updateLoan(id, payload) {
       payload.interestRate !== undefined ||
       payload.agreementFee !== undefined ||
       payload.termCount !== undefined ||
-      payload.startDate !== undefined;
+      payload.startDate !== undefined ||
+      (payload.type !== undefined && payload.type !== loan.type);
 
     if (!hasFinancialChanges) {
       await tx.loan.update({
@@ -591,6 +640,8 @@ async function updateLoan(id, payload) {
       });
       return;
     }
+
+    const todayStart = dateHelper.startOfDay(new Date());
 
     if (paidDues.length === 0) {
       // Clean slate: recalculate entire due schedule
@@ -627,7 +678,7 @@ async function updateLoan(id, payload) {
           dueNumber: d.dueNumber,
           dueDate: d.dueDate,
           amount: d.amount,
-          status: 'PENDING',
+          status: d.dueDate < todayStart ? 'MISSED' : 'PENDING',
         })),
       });
 
@@ -647,7 +698,7 @@ async function updateLoan(id, payload) {
         },
       });
     } else {
-      // Some dues already paid: preserve paid dues and adjust remaining unpaid dues
+      // Some dues already paid: preserve paid dues' payment records while updating amounts & due dates
       if (effectiveType === 'HIGH_VALUE') {
         const paidPrincipalSoFar = loan.totalCollection ? Number(loan.totalCollection) : 0;
         const newOutstanding = Math.max(0, round2(newPrincipal - paidPrincipalSoFar));
@@ -656,10 +707,19 @@ async function updateLoan(id, payload) {
           interestRate: newInterestRate,
         });
 
-        await tx.due.updateMany({
-          where: { loanId: realId, status: { not: 'PAID' } },
-          data: { amount: newMonthlyInterest },
-        });
+        const sortedDues = [...loan.dues].sort((a, b) => a.dueNumber - b.dueNumber);
+        for (const due of sortedDues) {
+          const newDueDate = calcDueDate('HIGH_VALUE', newStartDate, due.dueNumber);
+          const updateData = { dueDate: newDueDate };
+          if (due.status !== 'PAID') {
+            updateData.amount = newMonthlyInterest;
+            updateData.status = newDueDate < todayStart ? 'MISSED' : 'PENDING';
+          }
+          await tx.due.update({
+            where: { id: due.id },
+            data: updateData,
+          });
+        }
 
         await tx.loan.update({
           where: { id: realId },
@@ -674,33 +734,75 @@ async function updateLoan(id, payload) {
           },
         });
       } else {
-        // WEEKLY or MONTHLY — update ALL dues (paid + unpaid) to a uniform
-        // installment = principal ÷ termCount.  This ensures no mixed amounts
-        // appear in the due schedule regardless of when the edit happens.
+        // WEEKLY or MONTHLY — update ALL dues (paid + unpaid) to uniform installment
+        // AND recalculate every dueDate + endDate from newStartDate.
         let disbursedAmount = newPrincipal;
         if (effectiveType === 'WEEKLY' || effectiveType === 'MONTHLY') {
           const interestAmount = round2((newPrincipal * newInterestRate) / 100);
           disbursedAmount = round2(newPrincipal - interestAmount - newAgreementFee);
         }
 
-        const allDues = loan.dues.sort((a, b) => a.dueNumber - b.dueNumber);
+        const allDues = [...loan.dues].sort((a, b) => a.dueNumber - b.dueNumber);
         const effectiveTermCount = newTermCount || allDues.length;
         const baseInstallment = round2(newPrincipal / effectiveTermCount);
 
-        // Distribute across ALL dues; last due absorbs rounding remainder
+        // Update existing dues (preserving PAID status/paidDate/billNumber while recalculating dueDate & amount)
         let runningSum = 0;
-        for (let i = 0; i < allDues.length; i++) {
+        const loopCount = Math.min(allDues.length, effectiveTermCount);
+        for (let i = 0; i < loopCount; i++) {
           const due = allDues[i];
-          const isLast = i === allDues.length - 1;
+          const isLast = i === effectiveTermCount - 1;
           const amt = isLast
             ? round2(newPrincipal - runningSum)
             : baseInstallment;
           runningSum = round2(runningSum + amt);
+
+          const newDueDate = calcDueDate(effectiveType, newStartDate, due.dueNumber);
+          const dueUpdate = {
+            amount: amt,
+            dueDate: newDueDate,
+          };
+          if (due.status !== 'PAID') {
+            dueUpdate.status = newDueDate < todayStart ? 'MISSED' : 'PENDING';
+          }
           await tx.due.update({
             where: { id: due.id },
-            data: { amount: amt },
+            data: dueUpdate,
           });
         }
+
+        // If termCount increased beyond existing dues, create the extra dues
+        if (effectiveTermCount > allDues.length) {
+          const extraDues = [];
+          for (let i = allDues.length; i < effectiveTermCount; i++) {
+            const dueNum = i + 1;
+            const isLast = i === effectiveTermCount - 1;
+            const amt = isLast
+              ? round2(newPrincipal - runningSum)
+              : baseInstallment;
+            runningSum = round2(runningSum + amt);
+            const newDueDate = calcDueDate(effectiveType, newStartDate, dueNum);
+            extraDues.push({
+              loanId: realId,
+              dueNumber: dueNum,
+              dueDate: newDueDate,
+              amount: amt,
+              status: newDueDate < todayStart ? 'MISSED' : 'PENDING',
+            });
+          }
+          await tx.due.createMany({ data: extraDues });
+        } else if (effectiveTermCount < allDues.length) {
+          // If termCount shrank, delete trailing UNPAID dues beyond effectiveTermCount
+          const trailingIds = allDues
+            .slice(effectiveTermCount)
+            .filter((d) => d.status !== 'PAID')
+            .map((d) => d.id);
+          if (trailingIds.length > 0) {
+            await tx.due.deleteMany({ where: { id: { in: trailingIds } } });
+          }
+        }
+
+        const newEndDate = calcDueDate(effectiveType, newStartDate, effectiveTermCount);
 
         await tx.loan.update({
           where: { id: realId },
@@ -713,12 +815,13 @@ async function updateLoan(id, payload) {
             installmentAmount: baseInstallment,
             termCount: effectiveTermCount,
             startDate: newStartDate,
+            endDate: newEndDate,
             updatedAt: new Date(),
           },
         });
       }
     }
-  });
+  }, { timeout: 20000 });
 
   // Apply any remaining metadata updates directly (never swallow errors)
   if (Object.keys(metaUpdate).length > 0) {
