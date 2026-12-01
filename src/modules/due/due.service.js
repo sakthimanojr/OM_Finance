@@ -133,8 +133,8 @@ async function getTodaysDues() {
 }
 
 /**
- * Returns all pending/missed dues grouped by customer.
- * Each item includes customer info and a count + list of their pending dues.
+ * Returns all pending/missed dues grouped by loan (each loan independently).
+ * Each item includes customer & loan info and a count + list of pending dues.
  */
 async function getDuesByCustomer() {
   const now = new Date();
@@ -149,26 +149,27 @@ async function getDuesByCustomer() {
     orderBy: { loan: { loanNumber: 'asc' } },
   });
 
-  // Group by customer
+  // Group by loan so every loan appears individually even if phone/name matches
   const grouped = {};
   for (const due of dues) {
-    const customer = due.loan?.customer;
-    if (!customer) continue;
-    if (!grouped[customer.id]) {
-      grouped[customer.id] = {
+    const loan = due.loan;
+    const customer = loan?.customer;
+    if (!loan || !customer) continue;
+    if (!grouped[loan.id]) {
+      grouped[loan.id] = {
         customerId: customer.id,
         customerName: customer.name,
         customerPhone: customer.phone,
-        loanId: due.loan?.id || null,
-        loanNumber: due.loan?.loanNumber || null,
+        loanId: loan.id,
+        loanNumber: loan.loanNumber || null,
         pendingCount: 0,
         totalAmount: 0,
         dues: [],
       };
     }
-    grouped[customer.id].pendingCount += 1;
-    grouped[customer.id].totalAmount += Number(due.amount);
-    grouped[customer.id].dues.push(due);
+    grouped[loan.id].pendingCount += 1;
+    grouped[loan.id].totalAmount += Number(due.amount);
+    grouped[loan.id].dues.push(due);
   }
 
   // Sort by loan number numerically

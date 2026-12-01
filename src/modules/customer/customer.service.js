@@ -144,78 +144,119 @@ async function listCustomers({ search, status, page, limit }) {
   page = parseInt(page, 10) || 1;
   limit = parseInt(limit, 10) || 500;
   const where = {};
-  if (status) {
-    const s = status.toUpperCase();
-    if (s === 'ACTIVE') {
-      where.loans = { some: { status: { in: ['ACTIVE', 'OVERDUE'] } } };
-    } else if (s === 'CLOSED') {
-      where.loans = {
-        some: { status: { in: ['CLOSED', 'COMPLETED'] } },
-        none: { status: { in: ['ACTIVE', 'OVERDUE'] } },
-      };
-    } else {
-      where.status = status;
-    }
-  } else {
-    // When viewing 'All Loans' (default), only list customers who actually have loans
-    where.loans = { some: {} };
-  }
+
   if (search) {
     where.OR = [
-      { name: { contains: search, mode: 'insensitive' } },
-      { phone: { contains: search } },
-      { email: { contains: search, mode: 'insensitive' } },
+      { loanNumber: { contains: search, mode: 'insensitive' } },
+      { customer: { name: { contains: search, mode: 'insensitive' } } },
+      { customer: { phone: { contains: search } } },
+      { customer: { email: { contains: search, mode: 'insensitive' } } },
     ];
   }
 
-  const [items, total] = await Promise.all([
-    prisma.customer.findMany({
-      where,
-      include: {
-        loans: {
-          select: {
-            id: true,
-            loanNumber: true,
-            status: true,
-            type: true,
-            principal: true,
-            disbursedAmount: true,
-            totalCollection: true,
-            startDate: true,
-            createdAt: true,
-            dues: {
-              select: {
-                id: true,
-                status: true,
-                dueDate: true,
-              },
-            },
-          },
-          orderBy: { createdAt: 'desc' },
+  // Fetch every loan individually so each loan appears as its own entry
+  // regardless of shared phone numbers or customer names.
+  const loans = await prisma.loan.findMany({
+    where,
+    include: {
+      customer: true,
+      dues: {
+        select: {
+          id: true,
+          status: true,
+          dueDate: true,
         },
       },
-      orderBy: { createdAt: 'asc' },
-      skip: (page - 1) * limit,
-      take: limit,
-    }),
-    prisma.customer.count({ where }),
-  ]);
-
-  const sanitized = items.map(sanitizeCustomer);
-
-  // Sort by loan number numerically (e.g. LN-001 < LN-099)
-  sanitized.sort((a, b) => {
-    const numA = a.loanNumber ? parseInt(a.loanNumber.replace(/\D/g, ''), 10) : Infinity;
-    const numB = b.loanNumber ? parseInt(b.loanNumber.replace(/\D/g, ''), 10) : Infinity;
-    return numA - numB;
+    },
+    orderBy: { createdAt: 'desc' },
   });
 
+  const now = new Date();
+  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  const mapped = [];
+  for (const loan of loans) {
+    if (!loan.customer) continue;
+
+    // Self-heal loan status dynamically from dues
+    let correctedStatus = loan.status;
+    if (!['CLOSED', 'COMPLETED'].includes(loan.status) && Array.isArray(loan.dues) && loan.dues.length > 0) {
+      const hasOverdueDues = loan.dues.some(
+        (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
+      );
+      const allPaid = loan.dues.every((d) => d.status === 'PAID');
+      if (allPaid) {
+        correctedStatus = 'COMPLETED';
+      } else if (hasOverdueDues) {
+        correctedStatus = 'OVERDUE';
+      } else {
+        correctedStatus = 'ACTIVE';
+      }
+      if (correctedStatus !== loan.status) {
+        prisma.loan.update({ where: { id: loan.id }, data: { status: correctedStatus } }).catch(() => {});
+      }
+    }
+
+    const isClosed = ['CLOSED', 'COMPLETED'].includes(correctedStatus);
+    const effectiveStatus = isClosed
+      ? 'CLOSED'
+      : (correctedStatus === 'OVERDUE' ? 'OVERDUE' : 'ACTIVE');
+
+    // Apply status filter after self-healing
+    if (status) {
+      const s = status.toUpperCase();
+      if (s === 'ACTIVE' && isClosed) continue;
+      if (s === 'CLOSED' && !isClosed) continue;
+      if (s !== 'ACTIVE' && s !== 'CLOSED' && correctedStatus !== s && effectiveStatus !== s) continue;
+    }
+
+    const { aadhaarEncrypted, panEncrypted, ...custRest } = loan.customer;
+    mapped.push({
+      ...custRest,
+      status: effectiveStatus,
+      pan: panEncrypted ? decrypt(panEncrypted) : null,
+      loans: [
+        {
+          id: loan.id,
+          loanNumber: loan.loanNumber,
+          status: correctedStatus,
+          type: loan.type,
+          principal: loan.principal,
+          disbursedAmount: loan.disbursedAmount,
+          totalCollection: loan.totalCollection,
+          startDate: loan.startDate,
+          createdAt: loan.createdAt,
+          dues: loan.dues,
+        },
+      ],
+      loanId: loan.id,
+      activeLoanId: isClosed ? null : loan.id,
+      loanNumber: loan.loanNumber || null,
+      activeLoanNumber: isClosed ? null : (loan.loanNumber || null),
+      loanStatus: correctedStatus,
+      loanStartDate: loan.startDate,
+      loanCreatedAt: loan.createdAt,
+    });
+  }
+
+  // Sort numerically by loan number (e.g. LN-001 < LN-099 < LN-100)
+  mapped.sort((a, b) => {
+    const numA = a.loanNumber ? parseInt(a.loanNumber.replace(/\D/g, ''), 10) : Infinity;
+    const numB = b.loanNumber ? parseInt(b.loanNumber.replace(/\D/g, ''), 10) : Infinity;
+    if (numA !== numB) return numA - numB;
+    return (a.loanNumber || '').localeCompare(b.loanNumber || '');
+  });
+
+  const total = mapped.length;
+  const startIdx = (page - 1) * limit;
+  const paginated = mapped.slice(startIdx, startIdx + limit);
+
   return {
-    items: sanitized,
+    items: paginated,
     total,
     page,
     limit,
-    totalPages: Math.ceil(total / limit),
+    totalPages: Math.ceil(total / limit) || 1,
   };
 }
 
