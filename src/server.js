@@ -15,9 +15,12 @@ const server = app.listen(env.PORT, '0.0.0.0', () => {
   scheduleOverdueCheckerJob();
   scheduleBackupJob();
 
-  // Auto-ensure users table has canEdit column on startup
+  // Auto-ensure required columns exist on startup
   prisma.$executeRawUnsafe('ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "canEdit" BOOLEAN DEFAULT false;').catch((err) => {
     logger.warn(`canEdit column check warning: ${err.message}`);
+  });
+  prisma.$executeRawUnsafe('ALTER TABLE "dues" ADD COLUMN IF NOT EXISTS "billNumber" INTEGER;').catch((err) => {
+    logger.warn(`billNumber column check warning: ${err.message}`);
   });
 
   // Auto-cleanup any invalid loans without numbers or customers with no loans

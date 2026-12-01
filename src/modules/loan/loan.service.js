@@ -923,11 +923,11 @@ async function deleteLoan(id) {
   });
 }
 
-/// Returns the next suggested bill number (max existing billNumber on dues + 1).
+/// Returns the next suggested bill number (starting at 651, or max existing billNumber on dues + 1).
 async function getNextBillNumber() {
   const result = await prisma.due.aggregate({ _max: { billNumber: true } });
   const maxNum = result._max.billNumber || 0;
-  return maxNum + 1;
+  return Math.max(651, maxNum + 1);
 }
 
 /// Updates the billNumber on a specific due (admin-editable).

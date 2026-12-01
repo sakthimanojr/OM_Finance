@@ -13,6 +13,7 @@ const confirm = {
     paymentId: Joi.string().uuid().required(),
     upiRefNumber: Joi.string().max(100).optional(),
     paidAt: Joi.string().isoDate().optional(), // allow backdating: admin can set actual payment date
+    billNumber: Joi.number().integer().min(1).optional(),
   }),
 };
 
