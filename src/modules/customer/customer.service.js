@@ -465,7 +465,7 @@ async function deleteCustomer(id) {
     }
 
     // 6. Delete chit memberships if any
-    await tx.chitMember.deleteMany({ where: { customerId: id } }).catch(() => {});
+    await tx.chitMember.deleteMany({ where: { customerId: id } });
 
     // 7. Delete documents
     await tx.document.deleteMany({ where: { customerId: id } });
@@ -478,7 +478,7 @@ async function deleteCustomer(id) {
 
     // 10. Delete the associated user account if exists
     if (customer.userId) {
-      await tx.user.delete({ where: { id: customer.userId } }).catch(() => {});
+      await tx.user.delete({ where: { id: customer.userId } });
     }
 
     return { message: 'Customer and all associated records deleted successfully' };

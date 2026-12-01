@@ -614,13 +614,12 @@ async function updateLoan(id, payload) {
   }
 
   const effectiveType = payload.type || loan.type;
-  const paidDues = loan.dues.filter((d) => d.status === 'PAID');
-  const unpaidDues = loan.dues.filter((d) => d.status !== 'PAID');
+  let paidDues = loan.dues.filter((d) => d.status === 'PAID');
 
   await prisma.$transaction(async (tx) => {
     // ── Handle reopening CLOSED / COMPLETED loan ────────────────────────────
     if (['COMPLETED', 'CLOSED'].includes(loan.status) && payload.status === 'ACTIVE') {
-      await tx.closedLoan.deleteMany({ where: { loanId: realId } }).catch(() => {});
+      await tx.closedLoan.deleteMany({ where: { loanId: realId } });
 
       const allDues = await tx.due.findMany({
         where: { loanId: realId },
@@ -633,9 +632,19 @@ async function updateLoan(id, payload) {
       for (let i = 0; i < allDues.length; i++) {
         const d = allDues[i];
         if (i < targetPaid) {
-          newTotalCollection = round2(newTotalCollection + Number(d.paidAmount || d.amount));
+          if (d.status === 'PAID') {
+            newTotalCollection = round2(newTotalCollection + Number(d.paidAmount || d.amount));
+          }
         } else {
-          await tx.payment.deleteMany({ where: { dueId: d.id } }).catch(() => {});
+          const duePayments = await tx.payment.findMany({
+            where: { dueId: d.id },
+            select: { id: true },
+          });
+          const pIds = duePayments.map((p) => p.id);
+          if (pIds.length > 0) {
+            await tx.receipt.deleteMany({ where: { paymentId: { in: pIds } } });
+            await tx.payment.deleteMany({ where: { id: { in: pIds } } });
+          }
           await tx.due.update({
             where: { id: d.id },
             data: {
@@ -643,11 +652,19 @@ async function updateLoan(id, payload) {
               paidDate: null,
               paidAmount: 0,
               paymentMethod: null,
+              billNumber: null,
+              remarks: null,
             },
           });
+          d.status = 'PENDING';
+          d.paidDate = null;
+          d.paidAmount = 0;
+          d.paymentMethod = null;
         }
       }
 
+      loan.dues = allDues;
+      paidDues = allDues.filter((d) => d.status === 'PAID');
       metaUpdate.totalCollection = newTotalCollection;
       metaUpdate.status = 'ACTIVE';
     }
