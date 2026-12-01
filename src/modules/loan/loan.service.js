@@ -13,9 +13,23 @@ async function createLoan(payload) {
     throw ApiError.badRequest('Loan number is required to create a loan');
   }
   payload.loanNumber = String(payload.loanNumber).trim();
-  const existingLoan = await prisma.loan.findUnique({ where: { loanNumber: payload.loanNumber } });
+  const existingLoan = await prisma.loan.findFirst({
+    where: { loanNumber: { equals: payload.loanNumber, mode: 'insensitive' } },
+  });
   if (existingLoan) {
     throw ApiError.conflict(`A loan with loan number "${payload.loanNumber}" already exists`);
+  }
+
+  // Clean up any orphaned closed_loans snapshots for this loanNumber whose Loan no longer exists
+  const orphanClosed = await prisma.closedLoan.findMany({
+    where: { loanNumber: { equals: payload.loanNumber, mode: 'insensitive' } },
+    select: { id: true, loanId: true },
+  });
+  for (const oc of orphanClosed) {
+    const linkedLoan = await prisma.loan.findUnique({ where: { id: oc.loanId }, select: { id: true } });
+    if (!linkedLoan) {
+      await prisma.closedLoan.delete({ where: { id: oc.id } }).catch(() => {});
+    }
   }
 
   let customer;
@@ -442,12 +456,13 @@ async function updateLoan(id, payload) {
   });
   if (!loan) {
     loan = await prisma.loan.findFirst({
-      where: { loanNumber: id },
+      where: { loanNumber: { equals: id, mode: 'insensitive' } },
       include: { customer: true, dues: { orderBy: { dueNumber: 'asc' } } },
     });
   }
   if (!loan) throw ApiError.notFound('Loan not found');
   const realId = loan.id;
+  const oldLoanNumber = loan.loanNumber;
 
   const newPrincipal = payload.principal !== undefined ? Number(payload.principal) : Number(loan.principal);
   const newInterestRate = payload.interestRate !== undefined ? Number(payload.interestRate) : Number(loan.interestRate);
@@ -459,9 +474,13 @@ async function updateLoan(id, payload) {
   const metaUpdate = {};
   if (payload.loanNumber !== undefined && String(payload.loanNumber).trim()) {
     const newNumber = String(payload.loanNumber).trim();
-    // Check uniqueness (skip if same as current)
-    const existing = await prisma.loan.findUnique({ where: { loanNumber: newNumber } });
-    if (existing && existing.id !== realId) throw ApiError.conflict(`A loan with loan number "${newNumber}" already exists`);
+    const existing = await prisma.loan.findFirst({
+      where: {
+        loanNumber: { equals: newNumber, mode: 'insensitive' },
+        id: { not: realId },
+      },
+    });
+    if (existing) throw ApiError.conflict(`A loan with loan number "${newNumber}" already exists`);
     metaUpdate.loanNumber = newNumber;
   }
   if (payload.type !== undefined) metaUpdate.type = payload.type;
@@ -474,24 +493,45 @@ async function updateLoan(id, payload) {
     if (payload.customerName) customerData.name = String(payload.customerName).trim();
     if (payload.customerPhone) customerData.phone = String(payload.customerPhone).trim();
     await prisma.customer.update({ where: { id: loan.customerId }, data: customerData }).catch(() => {});
+
+    if (customerData.phone && loan.customer?.userId) {
+      const phoneConflict = await prisma.user.findFirst({
+        where: { phone: customerData.phone, id: { not: loan.customer.userId } },
+      });
+      if (!phoneConflict) {
+        await prisma.user.update({
+          where: { id: loan.customer.userId },
+          data: { phone: customerData.phone },
+        }).catch(() => {});
+      }
+    }
   }
+
+  // Helper to sync ClosedLoan snapshot whenever metadata changes
+  const syncClosedLoanSnapshot = async () => {
+    const closedSync = {};
+    if (metaUpdate.loanNumber) closedSync.loanNumber = metaUpdate.loanNumber;
+    if (metaUpdate.type) closedSync.loanType = metaUpdate.type;
+    if (payload.customerName) closedSync.customerName = String(payload.customerName).trim();
+    if (payload.customerPhone) closedSync.customerPhone = String(payload.customerPhone).trim();
+    if (Object.keys(closedSync).length === 0) return;
+
+    const matchWhere = [{ loanId: realId }];
+    if (oldLoanNumber) {
+      matchWhere.push({ loanNumber: { equals: oldLoanNumber, mode: 'insensitive' } });
+    }
+    await prisma.closedLoan.updateMany({
+      where: { OR: matchWhere },
+      data: closedSync,
+    }).catch(() => {});
+  };
 
   // ── Allow editing metadata (e.g. loan number) on CLOSED / COMPLETED loans ─
   if (['COMPLETED', 'CLOSED'].includes(loan.status) && payload.status !== 'ACTIVE') {
     if (Object.keys(metaUpdate).length > 0) {
       await prisma.loan.update({ where: { id: realId }, data: metaUpdate });
     }
-    // Also sync loanNumber and customer details in closed_loans table
-    const closedSync = {};
-    if (metaUpdate.loanNumber) closedSync.loanNumber = metaUpdate.loanNumber;
-    if (payload.customerName) closedSync.customerName = String(payload.customerName).trim();
-    if (payload.customerPhone) closedSync.customerPhone = String(payload.customerPhone).trim();
-    if (Object.keys(closedSync).length > 0) {
-      await prisma.closedLoan.updateMany({
-        where: { loanId: realId },
-        data: closedSync,
-      }).catch(() => {});
-    }
+    await syncClosedLoanSnapshot();
     return getLoanById(realId);
   }
 
@@ -502,10 +542,10 @@ async function updateLoan(id, payload) {
   await prisma.$transaction(async (tx) => {
     // ── Handle reopening CLOSED / COMPLETED loan ────────────────────────────
     if (['COMPLETED', 'CLOSED'].includes(loan.status) && payload.status === 'ACTIVE') {
-      await tx.closedLoan.deleteMany({ where: { loanId: id } }).catch(() => {});
+      await tx.closedLoan.deleteMany({ where: { loanId: realId } }).catch(() => {});
 
       const allDues = await tx.due.findMany({
-        where: { loanId: id },
+        where: { loanId: realId },
         orderBy: { dueNumber: 'asc' },
       });
 
@@ -543,7 +583,7 @@ async function updateLoan(id, payload) {
 
     if (!hasFinancialChanges) {
       await tx.loan.update({
-        where: { id },
+        where: { id: realId },
         data: {
           ...metaUpdate,
           updatedAt: new Date(),
@@ -580,10 +620,10 @@ async function updateLoan(id, payload) {
       }
 
       // Delete existing dues and create new due schedule
-      await tx.due.deleteMany({ where: { loanId: id } });
+      await tx.due.deleteMany({ where: { loanId: realId } });
       await tx.due.createMany({
         data: calcResult.dueSchedule.map((d) => ({
-          loanId: id,
+          loanId: realId,
           dueNumber: d.dueNumber,
           dueDate: d.dueDate,
           amount: d.amount,
@@ -592,7 +632,7 @@ async function updateLoan(id, payload) {
       });
 
       await tx.loan.update({
-        where: { id },
+        where: { id: realId },
         data: {
           ...metaUpdate,
           principal: newPrincipal,
@@ -617,12 +657,12 @@ async function updateLoan(id, payload) {
         });
 
         await tx.due.updateMany({
-          where: { loanId: id, status: { not: 'PAID' } },
+          where: { loanId: realId, status: { not: 'PAID' } },
           data: { amount: newMonthlyInterest },
         });
 
         await tx.loan.update({
-          where: { id },
+          where: { id: realId },
           data: {
             ...metaUpdate,
             principal: newPrincipal,
@@ -663,7 +703,7 @@ async function updateLoan(id, payload) {
         }
 
         await tx.loan.update({
-          where: { id },
+          where: { id: realId },
           data: {
             ...metaUpdate,
             principal: newPrincipal,
@@ -680,18 +720,12 @@ async function updateLoan(id, payload) {
     }
   });
 
-  // Apply any remaining metadata updates directly
+  // Apply any remaining metadata updates directly (never swallow errors)
   if (Object.keys(metaUpdate).length > 0) {
     await prisma.loan.update({ where: { id: realId }, data: metaUpdate });
   }
 
-  // Also sync loanNumber with closed_loans if any
-  if (metaUpdate.loanNumber) {
-    await prisma.closedLoan.updateMany({
-      where: { loanId: realId },
-      data: { loanNumber: metaUpdate.loanNumber },
-    }).catch(() => {});
-  }
+  await syncClosedLoanSnapshot();
 
   return getLoanById(realId);
 }
@@ -721,7 +755,7 @@ async function deleteLoan(id) {
   });
   if (!loan) {
     loan = await prisma.loan.findFirst({
-      where: { loanNumber: id },
+      where: { loanNumber: { equals: id, mode: 'insensitive' } },
       include: { dues: { select: { id: true } } },
     });
   }
@@ -730,11 +764,19 @@ async function deleteLoan(id) {
   if (!loan) {
     const closed = await prisma.closedLoan.findFirst({
       where: {
-        OR: [{ id }, { loanId: id }, { loanNumber: id }],
+        OR: [
+          { id },
+          { loanId: id },
+          { loanNumber: { equals: id, mode: 'insensitive' } },
+        ],
       },
     });
     if (closed) {
-      await prisma.closedLoan.delete({ where: { id: closed.id } });
+      const closedMatch = [{ id: closed.id }, { loanId: closed.loanId }];
+      if (closed.loanNumber) {
+        closedMatch.push({ loanNumber: { equals: closed.loanNumber, mode: 'insensitive' } });
+      }
+      await prisma.closedLoan.deleteMany({ where: { OR: closedMatch } });
       return { success: true, message: 'Closed loan record deleted successfully' };
     }
     throw ApiError.notFound('Loan not found');
@@ -747,13 +789,10 @@ async function deleteLoan(id) {
     const dueIds = loan.dues.map((d) => d.id);
 
     // 1. Find ALL payments associated with this loan (by loanId OR dueId)
+    const paymentWhere = [{ loanId: realId }];
+    if (dueIds.length > 0) paymentWhere.push({ dueId: { in: dueIds } });
     const payments = await tx.payment.findMany({
-      where: {
-        OR: [
-          { loanId: realId },
-          { dueId: { in: dueIds } },
-        ],
-      },
+      where: { OR: paymentWhere },
       select: { id: true },
     });
     const paymentIds = payments.map((p) => p.id);
@@ -761,24 +800,20 @@ async function deleteLoan(id) {
     // 2. Delete all receipts linked to these payments
     if (paymentIds.length > 0) {
       await tx.receipt.deleteMany({ where: { paymentId: { in: paymentIds } } });
-    }
-
-    // 3. Delete all payments
-    if (paymentIds.length > 0) {
       await tx.payment.deleteMany({ where: { id: { in: paymentIds } } });
     }
 
-    // 4. Delete all dues for this loan
+    // 3. Delete all dues for this loan
     await tx.due.deleteMany({ where: { loanId: realId } });
 
-    // 5. Delete closedLoan snapshots matching loanId or loanNumber
+    // 4. Delete closedLoan snapshots matching loanId or loanNumber
     const closedWhere = [{ loanId: realId }];
-    if (loanNum) closedWhere.push({ loanNumber: loanNum });
+    if (loanNum) closedWhere.push({ loanNumber: { equals: loanNum, mode: 'insensitive' } });
     await tx.closedLoan.deleteMany({
       where: { OR: closedWhere },
-    }).catch(() => {});
+    });
 
-    // 6. Delete the loan record itself
+    // 5. Delete the loan record itself
     await tx.loan.delete({ where: { id: realId } });
 
     return { success: true, message: `Loan ${loanNum || realId} deleted permanently from all tables` };

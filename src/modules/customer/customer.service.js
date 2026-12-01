@@ -365,7 +365,7 @@ async function deleteCustomer(id) {
   const customer = await prisma.customer.findUnique({
     where: { id },
     include: {
-      loans: { select: { id: true } },
+      loans: { select: { id: true, loanNumber: true, dues: { select: { id: true } } } },
       payments: { select: { id: true } },
     },
   });
@@ -373,37 +373,46 @@ async function deleteCustomer(id) {
 
   return prisma.$transaction(async (tx) => {
     const loanIds = customer.loans.map((l) => l.id);
-    const paymentIds = customer.payments.map((p) => p.id);
+    const loanNumbers = customer.loans.map((l) => l.loanNumber).filter(Boolean);
+    const dueIds = customer.loans.flatMap((l) => l.dues.map((d) => d.id));
 
-    // 1. Delete closed loans for this customer or their loans
+    // 1. Delete closed loans for this customer, their loans, or their loanNumbers
     await tx.closedLoan.deleteMany({
       where: {
         OR: [
           { customerId: id },
           ...(loanIds.length > 0 ? [{ loanId: { in: loanIds } }] : []),
+          ...(loanNumbers.length > 0 ? [{ loanNumber: { in: loanNumbers } }] : []),
         ],
       },
     });
 
-    // 2. Delete receipts for customer payments or loan payments
-    if (paymentIds.length > 0) {
-      await tx.receipt.deleteMany({ where: { paymentId: { in: paymentIds } } });
-    }
-
-    // 3. Delete dues for all loans
-    if (loanIds.length > 0) {
-      await tx.due.deleteMany({ where: { loanId: { in: loanIds } } });
-    }
-
-    // 4. Delete payments
-    await tx.payment.deleteMany({
+    // 2. Find ALL payments for customer, loans, or dues
+    const allPayments = await tx.payment.findMany({
       where: {
         OR: [
           { customerId: id },
           ...(loanIds.length > 0 ? [{ loanId: { in: loanIds } }] : []),
+          ...(dueIds.length > 0 ? [{ dueId: { in: dueIds } }] : []),
         ],
       },
+      select: { id: true },
     });
+    const paymentIds = Array.from(new Set([
+      ...customer.payments.map((p) => p.id),
+      ...allPayments.map((p) => p.id),
+    ]));
+
+    // 3. Delete receipts for all those payments
+    if (paymentIds.length > 0) {
+      await tx.receipt.deleteMany({ where: { paymentId: { in: paymentIds } } });
+      await tx.payment.deleteMany({ where: { id: { in: paymentIds } } });
+    }
+
+    // 4. Delete dues for all loans
+    if (loanIds.length > 0) {
+      await tx.due.deleteMany({ where: { loanId: { in: loanIds } } });
+    }
 
     // 5. Delete loans
     if (loanIds.length > 0) {

@@ -48,13 +48,13 @@ const listLoans = {
 
 const loanIdParam = {
   params: Joi.object({
-    id: Joi.string().uuid().required(),
+    id: Joi.string().trim().min(1).required(),
   }),
 };
 
 const closeLoan = {
   params: Joi.object({
-    id: Joi.string().uuid().required(),
+    id: Joi.string().trim().min(1).required(),
   }),
   body: Joi.object({
     remarks: Joi.string().max(500).optional(),
@@ -82,19 +82,18 @@ const repayPrincipal = {
 
 const updateLoan = {
   params: Joi.object({
-    id: Joi.string().uuid().required(),
+    id: Joi.string().trim().min(1).required(),
   }),
   body: Joi.object({
     // Financial fields
     principal: Joi.number().positive().optional(),
-    interestRate: Joi.number().positive().optional(),
+    interestRate: Joi.number().min(0).optional(),
     agreementFee: Joi.number().min(0).optional(),
     termCount: Joi.number().integer().min(1).optional(),
     startDate: Joi.date().optional(),
     // Metadata fields (super admin full edit)
-    loanNumber: Joi.string().trim().min(1).max(50).required().messages({
-      'string.empty': 'Loan number is required',
-      'any.required': 'Loan number is required',
+    loanNumber: Joi.string().trim().min(1).max(50).optional().messages({
+      'string.empty': 'Loan number cannot be empty',
     }),
     customerName: Joi.string().max(200).allow('', null).optional(),
     customerPhone: Joi.string().max(20).allow('', null).optional(),

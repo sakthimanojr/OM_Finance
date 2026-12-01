@@ -92,34 +92,41 @@ async function getClosedLoan(id) {
 async function deleteClosedLoan(id) {
   const closedLoan = await prisma.closedLoan.findFirst({
     where: {
-      OR: [{ id }, { loanId: id }, { loanNumber: id }],
+      OR: [
+        { id },
+        { loanId: id },
+        { loanNumber: { equals: id, mode: 'insensitive' } },
+      ],
     },
   });
   if (!closedLoan) throw ApiError.notFound('Closed loan not found');
 
   return prisma.$transaction(async (tx) => {
-    // 1. Delete from closed_loans
-    await tx.closedLoan.delete({ where: { id: closedLoan.id } });
+    // 1. Delete from closed_loans (matching id, loanId, or loanNumber)
+    const closedMatch = [{ id: closedLoan.id }, { loanId: closedLoan.loanId }];
+    if (closedLoan.loanNumber) {
+      closedMatch.push({ loanNumber: { equals: closedLoan.loanNumber, mode: 'insensitive' } });
+    }
+    await tx.closedLoan.deleteMany({ where: { OR: closedMatch } });
 
     // 2. Also clean up any lingering loan record matching this loanId or loanNumber
-    const matchConditions = [{ id: closedLoan.loanId }];
+    const loanMatch = [{ id: closedLoan.loanId }];
     if (closedLoan.loanNumber) {
-      matchConditions.push({ loanNumber: closedLoan.loanNumber });
+      loanMatch.push({ loanNumber: { equals: closedLoan.loanNumber, mode: 'insensitive' } });
     }
 
-    const loan = await tx.loan.findFirst({
-      where: {
-        OR: matchConditions,
-      },
+    const matchingLoans = await tx.loan.findMany({
+      where: { OR: loanMatch },
       include: { dues: { select: { id: true } } },
     });
 
-    if (loan) {
+    for (const loan of matchingLoans) {
       const dueIds = loan.dues.map((d) => d.id);
+      const paymentWhere = [{ loanId: loan.id }];
+      if (dueIds.length > 0) paymentWhere.push({ dueId: { in: dueIds } });
+
       const payments = await tx.payment.findMany({
-        where: {
-          OR: [{ loanId: loan.id }, { dueId: { in: dueIds } }],
-        },
+        where: { OR: paymentWhere },
         select: { id: true },
       });
       const paymentIds = payments.map((p) => p.id);

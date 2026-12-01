@@ -25,6 +25,7 @@ async function getClosedLoan(req, res, next) {
 async function deleteClosedLoan(req, res, next) {
   try {
     const result = await closedLoanService.deleteClosedLoan(req.params.id);
+    if (req.audit) await req.audit('DELETE_CLOSED_LOAN', 'ClosedLoan', req.params.id, {});
     return ApiResponse.success(res, { message: 'Closed loan deleted successfully', data: result });
   } catch (err) {
     next(err);
