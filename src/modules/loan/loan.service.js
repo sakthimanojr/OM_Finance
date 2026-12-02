@@ -312,7 +312,7 @@ async function closeLoan(id, remarks) {
  * (default: BANK_TRANSFER) on the given date (default: today), creates Payment records,
  * and marks the loans as CLOSED.
  */
-async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', paidAt = null, remarks = '' }) {
+async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', paidAt = null, billNumber = null, remarks = '' }) {
   if (!Array.isArray(loanIds) || loanIds.length === 0) {
     throw ApiError.badRequest('At least one loanId is required');
   }
@@ -320,6 +320,14 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
   const effectivePaidAt = paidAt && !isNaN(new Date(paidAt).getTime())
     ? new Date(paidAt)
     : new Date();
+  const parsedBillNumber =
+    billNumber !== null && billNumber !== undefined && billNumber !== ''
+      ? parseInt(billNumber, 10)
+      : null;
+  const effectiveBillNumber =
+    parsedBillNumber !== null && !isNaN(parsedBillNumber) && parsedBillNumber > 0
+      ? parsedBillNumber
+      : null;
 
   const results = [];
   let totalAmountSettled = 0;
@@ -361,14 +369,22 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
           totalDuesSettled += 1;
         }
 
+        const dueUpdateData = {
+          status: 'PAID',
+          paidDate: effectivePaidAt,
+          paidAmount: totalDueAmt,
+          paymentMethod: paymentMethod,
+        };
+        if (effectiveBillNumber !== null) {
+          dueUpdateData.billNumber = effectiveBillNumber;
+        }
+        if (remarks) {
+          dueUpdateData.remarks = remarks;
+        }
+
         await tx.due.update({
           where: { id: due.id },
-          data: {
-            status: 'PAID',
-            paidDate: effectivePaidAt,
-            paidAmount: totalDueAmt,
-            paymentMethod: paymentMethod,
-          },
+          data: dueUpdateData,
         });
       }
 
@@ -419,6 +435,8 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
     closedCount: results.length,
     totalAmountSettled,
     totalDuesSettled,
+    billNumber: effectiveBillNumber,
+    paidAt: effectivePaidAt,
     loans: results,
   };
 }
