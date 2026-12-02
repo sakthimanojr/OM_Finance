@@ -187,21 +187,18 @@ async function getDailyRecord(queryDate) {
     console.warn('dailyRecord.getDailyRecord payments error:', err.message);
   }
 
-  // 3. Fetch all non-CLOSED loans in [anchorStart, endOfDay]
+  // 3. Fetch all loans disbursed in [anchorStart, endOfDay] strictly by loan startDate
+  // (backdated loans entered today have an older startDate and must only appear on that startDate)
   let rangeLoans = [];
   try {
     rangeLoans = await prisma.loan.findMany({
       where: {
-        OR: [
-          { startDate: { gte: anchorStart, lte: endOfDay } },
-          { createdAt: { gte: anchorStart, lte: endOfDay } },
-        ],
-        status: { not: 'CLOSED' },
+        startDate: { gte: anchorStart, lte: endOfDay },
       },
       include: {
         customer: { select: { id: true, name: true, phone: true } },
       },
-      orderBy: { createdAt: 'asc' },
+      orderBy: { startDate: 'asc' },
     });
   } catch (err) {
     console.warn('dailyRecord.getDailyRecord loans error:', err.message);
@@ -229,17 +226,11 @@ async function getDailyRecord(queryDate) {
     paymentsByDate.get(key).push(p);
   }
 
-  // Deduplicate loans and bucket by date (prefer startDate if in range, else createdAt)
-  const uniqueLoansMap = new Map();
-  for (const l of rangeLoans) {
-    if (!uniqueLoansMap.has(l.id)) uniqueLoansMap.set(l.id, l);
-  }
+  // Bucket loans strictly by their disbursement startDate
   const loansByDate = new Map();
-  for (const l of uniqueLoansMap.values()) {
-    const sd = l.startDate ? new Date(l.startDate) : null;
-    const inRangeStart = sd && sd >= anchorStart && sd <= endOfDay;
-    const bucketDate = inRangeStart ? sd : l.createdAt;
-    const key = toUtcDateKey(bucketDate);
+  for (const l of rangeLoans) {
+    if (!l.startDate) continue;
+    const key = toUtcDateKey(l.startDate);
     if (!loansByDate.has(key)) loansByDate.set(key, []);
     loansByDate.get(key).push(l);
   }
