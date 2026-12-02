@@ -161,11 +161,11 @@ async function getDailyRecord(queryDate) {
   const anchorStart =
     startOfDay >= ROLLOVER_MIN_DATE && allSavedInRange.length > 0
       ? new Date(Date.UTC(
-          allSavedInRange[0].recordDate.getUTCFullYear(),
-          allSavedInRange[0].recordDate.getUTCMonth(),
-          allSavedInRange[0].recordDate.getUTCDate(),
-          0, 0, 0, 0
-        ))
+        allSavedInRange[0].recordDate.getUTCFullYear(),
+        allSavedInRange[0].recordDate.getUTCMonth(),
+        allSavedInRange[0].recordDate.getUTCDate(),
+        0, 0, 0, 0
+      ))
       : startOfDay;
 
   // 2. Fetch all SUCCESS payments in [anchorStart, endOfDay]
@@ -215,7 +215,7 @@ async function getDailyRecord(queryDate) {
     for (const row of rawFlags) {
       overriddenDates.add(toUtcDateKey(row.recordDate));
     }
-  } catch (_) {}
+  } catch (_) { }
 
   // Group payments by UTC date key
   const paymentsByDate = new Map();
@@ -391,19 +391,19 @@ async function getDailyRecord(queryDate) {
 
     const closingBalanceBag = round2(
       openingBag +
-        billIncomeBag +
-        loansGivenIncomeBag +
-        otherIncome1Amount -
-        loansGivenPrincipalBag -
-        expensesBag
+      billIncomeBag +
+      loansGivenIncomeBag +
+      otherIncome1Amount -
+      loansGivenPrincipalBag -
+      expensesBag
     );
     const closingBalanceBank = round2(
       openingBank +
-        billIncomeBank +
-        loansGivenIncomeBank +
-        otherIncome2Amount -
-        loansGivenPrincipalBank -
-        expensesBank
+      billIncomeBank +
+      loansGivenIncomeBank +
+      otherIncome2Amount -
+      loansGivenPrincipalBank -
+      expensesBank
     );
     const closingBalance = round2(closingBalanceBag + closingBalanceBank);
 
@@ -411,7 +411,7 @@ async function getDailyRecord(queryDate) {
       targetDayData = {
         savedRecord: saved,
         hasPreviousDay,
-        previousDayClosing: prevDayClosing,
+        previousDayClosing,
         previousDayClosingBag: prevDayClosingBag,
         previousDayClosingBank: prevDayClosingBank,
         openingOverridden: overriddenDates.has(key),
@@ -534,8 +534,8 @@ async function saveDailyRecord(payload, adminUserId = null) {
     payload.openingOverridden !== undefined
       ? Boolean(payload.openingOverridden)
       : currentComputed.hasPreviousDay &&
-        (Math.abs(openingBalanceBag - currentComputed.previousDayClosingBag) > 0.01 ||
-          Math.abs(openingBalanceBank - currentComputed.previousDayClosingBank) > 0.01);
+      (Math.abs(openingBalanceBag - currentComputed.previousDayClosingBag) > 0.01 ||
+        Math.abs(openingBalanceBank - currentComputed.previousDayClosingBank) > 0.01);
 
   const billIncomeBag = round2(Number(payload.billIncomeBag) || 0);
   const billIncomeBank = round2(Number(payload.billIncomeBank) || 0);
@@ -590,20 +590,20 @@ async function saveDailyRecord(payload, adminUserId = null) {
 
   const closingBalanceBag = round2(
     openingBalanceBag +
-      billIncomeBag +
-      loansGivenIncomeBag +
-      otherIncome1Amount -
-      loansGivenPrincipalBag -
-      expensesBag
+    billIncomeBag +
+    loansGivenIncomeBag +
+    otherIncome1Amount -
+    loansGivenPrincipalBag -
+    expensesBag
   );
 
   const closingBalanceBank = round2(
     openingBalanceBank +
-      billIncomeBank +
-      loansGivenIncomeBank +
-      otherIncome2Amount -
-      loansGivenPrincipalBank -
-      expensesBank
+    billIncomeBank +
+    loansGivenIncomeBank +
+    otherIncome2Amount -
+    loansGivenPrincipalBank -
+    expensesBank
   );
 
   const closingBalance = round2(closingBalanceBag + closingBalanceBank);
