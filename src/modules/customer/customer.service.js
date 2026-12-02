@@ -105,6 +105,7 @@ function sanitizeCustomer(customer) {
     loanNumber: latestLoan?.loanNumber || null,
     activeLoanNumber: activeLoan?.loanNumber || null,
     loanStatus: latestLoan?.status || null,
+    loanType: latestLoan?.type || null,
     loanStartDate: latestLoan?.startDate || null,
     loanCreatedAt: latestLoan?.createdAt || null,
   };
@@ -238,6 +239,7 @@ async function listCustomers({ search, status, page, limit }) {
       loanNumber: loan.loanNumber || null,
       activeLoanNumber: isClosed ? null : (loan.loanNumber || null),
       loanStatus: correctedStatus,
+      loanType: loan.type,
       loanStartDate: loan.startDate,
       loanCreatedAt: loan.createdAt,
     });
