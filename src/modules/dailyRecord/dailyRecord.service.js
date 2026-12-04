@@ -65,6 +65,7 @@ async function ensureDailyRecordsTable() {
     await prisma.$executeRawUnsafe(`ALTER TABLE "daily_records" ADD COLUMN IF NOT EXISTS "closingBalanceBag" DECIMAL(15,2) NOT NULL DEFAULT 0;`);
     await prisma.$executeRawUnsafe(`ALTER TABLE "daily_records" ADD COLUMN IF NOT EXISTS "closingBalanceBank" DECIMAL(15,2) NOT NULL DEFAULT 0;`);
     await prisma.$executeRawUnsafe(`ALTER TABLE "daily_records" ADD COLUMN IF NOT EXISTS "openingOverridden" BOOLEAN NOT NULL DEFAULT false;`);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "daily_records" ADD COLUMN IF NOT EXISTS "otherIncomeDetails" JSONB;`);
 
     tableEnsured = true;
   } catch (err) {
@@ -113,6 +114,38 @@ function toUtcDateKey(dt) {
 
 function addUtcDays(dateObj, days) {
   return new Date(dateObj.getTime() + days * 86400000);
+}
+
+function normalizeChannel(ch) {
+  const s = String(ch || '').toUpperCase();
+  return s === 'ACCOUNT' || s === 'BANK' || s === 'BANK_TRANSFER' ? 'ACCOUNT' : 'BAG';
+}
+
+function normalizeLedgerEntries(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const label = item.label ? String(item.label).trim() : '';
+    const amount = round2(Number(item.amount) || 0);
+    const channel = normalizeChannel(item.channel);
+    if (amount > 0 || label) {
+      out.push({ label, amount, channel });
+    }
+  }
+  return out;
+}
+
+function summarizeChannelEntries(entries) {
+  let bag = 0;
+  let bank = 0;
+  for (const e of entries) {
+    if (e.channel === 'ACCOUNT') bank += e.amount;
+    else bag += e.amount;
+  }
+  bag = round2(bag);
+  bank = round2(bank);
+  return { bag, bank, total: round2(bag + bank) };
 }
 
 // Daybook Cash-in-Bag & Cash-in-Account tracking starts from 2026-12-01.
@@ -204,16 +237,21 @@ async function getDailyRecord(queryDate) {
     console.warn('dailyRecord.getDailyRecord loans error:', err.message);
   }
 
-  // Check if openingOverridden column exists on fetched saved records
-  let overriddenDates = new Set();
+  // Fetch extra JSON/flag columns (openingOverridden, otherIncomeDetails) on saved records
+  const overriddenDates = new Set();
+  const otherIncomeDetailsByDate = new Map();
   try {
-    const rawFlags = await prisma.$queryRawUnsafe(
-      `SELECT "recordDate" FROM "daily_records" WHERE "openingOverridden" = true AND "recordDate" >= $1 AND "recordDate" <= $2`,
+    const rawExtras = await prisma.$queryRawUnsafe(
+      `SELECT "recordDate", "openingOverridden", "otherIncomeDetails" FROM "daily_records" WHERE "recordDate" >= $1 AND "recordDate" <= $2`,
       anchorStart,
       endOfDay
     );
-    for (const row of rawFlags) {
-      overriddenDates.add(toUtcDateKey(row.recordDate));
+    for (const row of rawExtras) {
+      const k = toUtcDateKey(row.recordDate);
+      if (row.openingOverridden === true) overriddenDates.add(k);
+      if (Array.isArray(row.otherIncomeDetails)) {
+        otherIncomeDetailsByDate.set(k, row.otherIncomeDetails);
+      }
     }
   } catch (_) { }
 
@@ -373,10 +411,37 @@ async function getDailyRecord(queryDate) {
     const otherIncome2Label = saved?.otherIncome2Label || '';
     const otherIncome2Amount = saved ? Number(saved.otherIncome2Amount) : 0;
 
-    const expensesBag = saved ? Number(saved.expensesBag ?? saved.expenses ?? 0) : 0;
-    const expensesBank = saved ? Number(saved.expensesBank ?? 0) : 0;
+    let otherIncomeDetails = normalizeLedgerEntries(otherIncomeDetailsByDate.get(key));
+    let otherIncomeBag = otherIncome1Amount;
+    let otherIncomeBank = otherIncome2Amount;
+    if (otherIncomeDetails.length > 0) {
+      const sums = summarizeChannelEntries(otherIncomeDetails);
+      otherIncomeBag = sums.bag;
+      otherIncomeBank = sums.bank;
+    } else if (otherIncome1Amount > 0 || otherIncome1Label || otherIncome2Amount > 0 || otherIncome2Label) {
+      otherIncomeDetails = [];
+      if (otherIncome1Amount > 0 || otherIncome1Label) {
+        otherIncomeDetails.push({ label: otherIncome1Label, amount: round2(otherIncome1Amount), channel: 'BAG' });
+      }
+      if (otherIncome2Amount > 0 || otherIncome2Label) {
+        otherIncomeDetails.push({ label: otherIncome2Label, amount: round2(otherIncome2Amount), channel: 'ACCOUNT' });
+      }
+    }
+    const otherIncomeTotal = round2(otherIncomeBag + otherIncomeBank);
+
+    let expensesBag = saved ? Number(saved.expensesBag ?? saved.expenses ?? 0) : 0;
+    let expensesBank = saved ? Number(saved.expensesBank ?? 0) : 0;
+    let expensesDetails = normalizeLedgerEntries(saved?.expensesDetails);
+    if (expensesDetails.length > 0) {
+      const expSums = summarizeChannelEntries(expensesDetails);
+      expensesBag = expSums.bag;
+      expensesBank = expSums.bank;
+    } else if (expensesBag > 0 || expensesBank > 0) {
+      expensesDetails = [];
+      if (expensesBag > 0) expensesDetails.push({ label: 'Cash Expense', amount: round2(expensesBag), channel: 'BAG' });
+      if (expensesBank > 0) expensesDetails.push({ label: 'Account Expense', amount: round2(expensesBank), channel: 'ACCOUNT' });
+    }
     const expenses = round2(expensesBag + expensesBank);
-    const expensesDetails = saved?.expensesDetails || [];
 
     const loansGivenCount = live.autoLoansGivenCount;
     const loansGivenPrincipalBag = live.autoLoansGivenPrincipalBag;
@@ -393,7 +458,7 @@ async function getDailyRecord(queryDate) {
       openingBag +
       billIncomeBag +
       loansGivenIncomeBag +
-      otherIncome1Amount -
+      otherIncomeBag -
       loansGivenPrincipalBag -
       expensesBag
     );
@@ -401,7 +466,7 @@ async function getDailyRecord(queryDate) {
       openingBank +
       billIncomeBank +
       loansGivenIncomeBank +
-      otherIncome2Amount -
+      otherIncomeBank -
       loansGivenPrincipalBank -
       expensesBank
     );
@@ -426,6 +491,10 @@ async function getDailyRecord(queryDate) {
         otherIncome1Amount,
         otherIncome2Label,
         otherIncome2Amount,
+        otherIncomeBag,
+        otherIncomeBank,
+        otherIncomeTotal,
+        otherIncomeDetails,
         expenses,
         expensesBag,
         expensesBank,
@@ -484,6 +553,10 @@ async function getDailyRecord(queryDate) {
     otherIncome1Amount: d.otherIncome1Amount,
     otherIncome2Label: d.otherIncome2Label,
     otherIncome2Amount: d.otherIncome2Amount,
+    otherIncomeBag: d.otherIncomeBag,
+    otherIncomeBank: d.otherIncomeBank,
+    otherIncomeTotal: d.otherIncomeTotal,
+    otherIncomeDetails: d.otherIncomeDetails,
 
     // Combined & Breakdown Expenses
     expenses: d.expenses,
@@ -545,19 +618,47 @@ async function saveDailyRecord(payload, adminUserId = null) {
       : (billIncomeBag + billIncomeBank)
   );
 
-  const otherIncome1Label = payload.otherIncome1Label ? String(payload.otherIncome1Label).trim() : null;
-  const otherIncome1Amount = round2(Number(payload.otherIncome1Amount) || 0);
-  const otherIncome2Label = payload.otherIncome2Label ? String(payload.otherIncome2Label).trim() : null;
-  const otherIncome2Amount = round2(Number(payload.otherIncome2Amount) || 0);
+  let otherIncome1Label = payload.otherIncome1Label ? String(payload.otherIncome1Label).trim() : null;
+  let otherIncome1Amount = round2(Number(payload.otherIncome1Amount) || 0);
+  let otherIncome2Label = payload.otherIncome2Label ? String(payload.otherIncome2Label).trim() : null;
+  let otherIncome2Amount = round2(Number(payload.otherIncome2Amount) || 0);
 
-  const expensesBag = round2(Number(payload.expensesBag) || 0);
-  const expensesBank = round2(Number(payload.expensesBank) || 0);
-  const expenses = round2(
-    payload.expenses !== undefined
-      ? Number(payload.expenses)
-      : (expensesBag + expensesBank)
-  );
-  const expensesDetails = payload.expensesDetails || null;
+  let otherIncomeDetails = Array.isArray(payload.otherIncomeDetails)
+    ? normalizeLedgerEntries(payload.otherIncomeDetails)
+    : null;
+  if (otherIncomeDetails !== null) {
+    const incSums = summarizeChannelEntries(otherIncomeDetails);
+    otherIncome1Amount = incSums.bag;
+    otherIncome2Amount = incSums.bank;
+    const bagLabels = otherIncomeDetails.filter((e) => e.channel === 'BAG' && e.label).map((e) => e.label);
+    const bankLabels = otherIncomeDetails.filter((e) => e.channel === 'ACCOUNT' && e.label).map((e) => e.label);
+    otherIncome1Label = bagLabels.join(', ') || null;
+    otherIncome2Label = bankLabels.join(', ') || null;
+  } else {
+    otherIncomeDetails = [];
+    if (otherIncome1Amount > 0 || otherIncome1Label) {
+      otherIncomeDetails.push({ label: otherIncome1Label || '', amount: otherIncome1Amount, channel: 'BAG' });
+    }
+    if (otherIncome2Amount > 0 || otherIncome2Label) {
+      otherIncomeDetails.push({ label: otherIncome2Label || '', amount: otherIncome2Amount, channel: 'ACCOUNT' });
+    }
+  }
+
+  let expensesBag = round2(Number(payload.expensesBag) || 0);
+  let expensesBank = round2(Number(payload.expensesBank) || 0);
+  let expensesDetails = Array.isArray(payload.expensesDetails)
+    ? normalizeLedgerEntries(payload.expensesDetails)
+    : null;
+  if (expensesDetails !== null) {
+    const expSums = summarizeChannelEntries(expensesDetails);
+    expensesBag = expSums.bag;
+    expensesBank = expSums.bank;
+  } else {
+    expensesDetails = [];
+    if (expensesBag > 0) expensesDetails.push({ label: 'Cash Expense', amount: expensesBag, channel: 'BAG' });
+    if (expensesBank > 0) expensesDetails.push({ label: 'Account Expense', amount: expensesBank, channel: 'ACCOUNT' });
+  }
+  const expenses = round2(expensesBag + expensesBank);
 
   const loansGivenCount = parseInt(payload.loansGivenCount, 10) || 0;
   const loansGivenPrincipalBag = round2(Number(payload.loansGivenPrincipalBag) || 0);
@@ -677,8 +778,9 @@ async function saveDailyRecord(payload, adminUserId = null) {
   });
 
   await prisma.$executeRawUnsafe(
-    `UPDATE "daily_records" SET "openingOverridden" = $1 WHERE "recordDate" = $2`,
+    `UPDATE "daily_records" SET "openingOverridden" = $1, "otherIncomeDetails" = $2::jsonb WHERE "recordDate" = $3`,
     isOpeningOverridden,
+    JSON.stringify(otherIncomeDetails),
     startOfDay
   );
 
@@ -687,6 +789,10 @@ async function saveDailyRecord(payload, adminUserId = null) {
     closingBalance,
     closingBalanceBag,
     closingBalanceBank,
+    otherIncomeBag: otherIncome1Amount,
+    otherIncomeBank: otherIncome2Amount,
+    otherIncomeDetails,
+    expensesDetails,
     openingOverridden: isOpeningOverridden,
     message: `Daily record for ${dateStr} saved successfully`,
   };
