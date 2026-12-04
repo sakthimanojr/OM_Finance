@@ -411,7 +411,7 @@ async function getDailyRecord(queryDate) {
       targetDayData = {
         savedRecord: saved,
         hasPreviousDay,
-        previousDayClosing,
+        previousDayClosing: prevDayClosing,
         previousDayClosingBag: prevDayClosingBag,
         previousDayClosingBank: prevDayClosingBank,
         openingOverridden: overriddenDates.has(key),
