@@ -66,7 +66,6 @@ const batchCloseLoans = {
     loanIds: Joi.array().items(Joi.string().required()).min(1).required(),
     paymentMethod: Joi.string().valid('BANK_TRANSFER', 'CASH', 'UPI', 'ONLINE').default('BANK_TRANSFER'),
     paidAt: Joi.date().optional(),
-    billNumber: Joi.number().integer().min(1).allow(null).optional(),
     remarks: Joi.string().allow('', null).optional(),
   }),
 };

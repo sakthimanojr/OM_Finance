@@ -56,19 +56,17 @@ async function closeLoan(req, res, next) {
 
 async function batchCloseLoans(req, res, next) {
   try {
-    const { loanIds, paymentMethod = 'BANK_TRANSFER', paidAt, billNumber, remarks } = req.body;
+    const { loanIds, paymentMethod = 'BANK_TRANSFER', paidAt, remarks } = req.body;
     const result = await loanService.settleAndCloseLoans({
       loanIds,
       paymentMethod,
       paidAt,
-      billNumber,
       remarks,
     });
     if (req.audit) {
       await req.audit('BATCH_CLOSE_LOANS', 'Loan', null, {
         closedCount: result.closedCount,
         totalAmountSettled: result.totalAmountSettled,
-        billNumber: result.billNumber ?? null,
         paidAt: result.paidAt ?? null,
       });
     }
@@ -120,26 +118,5 @@ async function deleteLoan(req, res, next) {
   }
 }
 
-async function nextBillNumber(req, res, next) {
-  try {
-    const number = await loanService.getNextBillNumber();
-    return ApiResponse.success(res, { data: { billNumber: number } });
-  } catch (err) {
-    next(err);
-  }
-}
-
-async function updateDueBillNumber(req, res, next) {
-  try {
-    const { dueId } = req.params;
-    const { billNumber } = req.body;
-    const due = await loanService.updateDueBillNumber(dueId, billNumber);
-    if (req.audit) await req.audit('UPDATE_DUE_BILL_NUMBER', 'Due', dueId, { billNumber });
-    return ApiResponse.success(res, { message: 'Bill number updated', data: due });
-  } catch (err) {
-    next(err);
-  }
-}
-
-module.exports = { createLoan, updateLoan, getLoan, listLoans, closeLoan, batchCloseLoans, repayPrincipal, nextLoanNumber, nextBillNumber, updateDueBillNumber, deleteLoan };
+module.exports = { createLoan, updateLoan, getLoan, listLoans, closeLoan, batchCloseLoans, repayPrincipal, nextLoanNumber, deleteLoan };
 

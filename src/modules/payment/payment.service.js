@@ -82,13 +82,13 @@ async function initiatePayment({ dueId, method, amount }) {
  * verification in a production integration). Marks the due as PAID, updates
  * loan totals, generates a receipt, and notifies the customer.
  */
-async function confirmPayment(paymentId, upiRefNumber, confirmedByAdminId = null, paidAt = null, billNumber = null) {
+async function confirmPayment(paymentId, upiRefNumber, confirmedByAdminId = null, paidAt = null) {
   const payment = await prisma.payment.findUnique({
     where: { id: paymentId },
     include: { due: true, loan: true, customer: true },
   });
   if (!payment) throw ApiError.notFound('Payment not found');
-  return _confirmPaymentCore(payment, { upiRefNumber, paidAt, billNumber });
+  return _confirmPaymentCore(payment, { upiRefNumber, paidAt });
 }
 
 /**
@@ -107,7 +107,7 @@ async function confirmPaymentByOrderId(gatewayOrderId, { razorpayPaymentId, gate
   return _confirmPaymentCore(payment, { upiRefNumber: razorpayPaymentId, gatewaySignature });
 }
 
-async function _confirmPaymentCore(payment, { upiRefNumber, gatewaySignature, paidAt, billNumber } = {}) {
+async function _confirmPaymentCore(payment, { upiRefNumber, gatewaySignature, paidAt } = {}) {
   if (payment.status === 'SUCCESS') {
     // Idempotent: webhooks can be delivered more than once.
     return { payment, receipt: await receiptService.getReceiptByPaymentId(payment.id).catch(() => null) };
@@ -129,16 +129,12 @@ async function _confirmPaymentCore(payment, { upiRefNumber, gatewaySignature, pa
       },
     });
 
-    // Build due update data — include billNumber if supplied
     const dueUpdateData = {
       status: 'PAID',
       paidDate: effectivePaidAt,
       paidAmount: payment.amount,
       paymentMethod: payment.method,
     };
-    if (billNumber !== null && billNumber !== undefined) {
-      dueUpdateData.billNumber = parseInt(billNumber, 10);
-    }
 
     await tx.due.update({
       where: { id: payment.dueId },

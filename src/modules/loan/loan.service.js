@@ -312,7 +312,7 @@ async function closeLoan(id, remarks) {
  * (default: BANK_TRANSFER) on the given date (default: today), creates Payment records,
  * and marks the loans as CLOSED.
  */
-async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', paidAt = null, billNumber = null, remarks = '' }) {
+async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', paidAt = null, remarks = '' }) {
   if (!Array.isArray(loanIds) || loanIds.length === 0) {
     throw ApiError.badRequest('At least one loanId is required');
   }
@@ -320,14 +320,6 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
   const effectivePaidAt = paidAt && !isNaN(new Date(paidAt).getTime())
     ? new Date(paidAt)
     : new Date();
-  const parsedBillNumber =
-    billNumber !== null && billNumber !== undefined && billNumber !== ''
-      ? parseInt(billNumber, 10)
-      : null;
-  const effectiveBillNumber =
-    parsedBillNumber !== null && !isNaN(parsedBillNumber) && parsedBillNumber > 0
-      ? parsedBillNumber
-      : null;
 
   const results = [];
   let totalAmountSettled = 0;
@@ -375,9 +367,6 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
           paidAmount: totalDueAmt,
           paymentMethod: paymentMethod,
         };
-        if (effectiveBillNumber !== null) {
-          dueUpdateData.billNumber = effectiveBillNumber;
-        }
         if (remarks) {
           dueUpdateData.remarks = remarks;
         }
@@ -435,7 +424,6 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
     closedCount: results.length,
     totalAmountSettled,
     totalDuesSettled,
-    billNumber: effectiveBillNumber,
     paidAt: effectivePaidAt,
     loans: results,
   };
@@ -670,7 +658,6 @@ async function updateLoan(id, payload) {
               paidDate: null,
               paidAmount: 0,
               paymentMethod: null,
-              billNumber: null,
               remarks: null,
             },
           });
@@ -811,7 +798,7 @@ async function updateLoan(id, payload) {
         const effectiveTermCount = newTermCount || allDues.length;
         const baseInstallment = round2(newPrincipal / effectiveTermCount);
 
-        // Update existing dues (preserving PAID status/paidDate/billNumber while recalculating dueDate & amount)
+        // Update existing dues (preserving PAID status/paidDate while recalculating dueDate & amount)
         let runningSum = 0;
         const loopCount = Math.min(allDues.length, effectiveTermCount);
         for (let i = 0; i < loopCount; i++) {
@@ -988,22 +975,5 @@ async function deleteLoan(id) {
   });
 }
 
-/// Returns the next suggested bill number (starting at 651, or max existing billNumber on dues + 1).
-async function getNextBillNumber() {
-  const result = await prisma.due.aggregate({ _max: { billNumber: true } });
-  const maxNum = result._max.billNumber || 0;
-  return Math.max(651, maxNum + 1);
-}
-
-/// Updates the billNumber on a specific due (admin-editable).
-async function updateDueBillNumber(dueId, billNumber) {
-  const due = await prisma.due.findUnique({ where: { id: dueId } });
-  if (!due) throw ApiError.notFound('Due not found');
-  return prisma.due.update({
-    where: { id: dueId },
-    data: { billNumber: billNumber !== null ? parseInt(billNumber, 10) : null },
-  });
-}
-
-module.exports = { createLoan, updateLoan, getLoanById, listLoans, closeLoan, settleAndCloseLoans, repayPrincipal, getNextLoanNumber, getNextBillNumber, updateDueBillNumber, deleteLoan };
+module.exports = { createLoan, updateLoan, getLoanById, listLoans, closeLoan, settleAndCloseLoans, repayPrincipal, getNextLoanNumber, deleteLoan };
 

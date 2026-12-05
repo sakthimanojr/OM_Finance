@@ -18,7 +18,6 @@ router.use(authMiddleware);
 router.post('/', roleGuard('SUPER_ADMIN'), validate(schemas.createLoan), controller.createLoan);
 router.post('/batch-close', roleGuard('SUPER_ADMIN'), validate(schemas.batchCloseLoans), controller.batchCloseLoans);
 router.get('/next-number', controller.nextLoanNumber);
-router.get('/next-bill-number', controller.nextBillNumber);
 router.get('/', validate(schemas.listLoans), controller.listLoans);
 router.get('/:id', validate(schemas.loanIdParam), controller.getLoan);
 router.patch('/:id', roleGuard('SUPER_ADMIN'), validate(schemas.updateLoan), controller.updateLoan);
@@ -30,7 +29,6 @@ router.post(
   validate(schemas.repayPrincipal),
   controller.repayPrincipal
 );
-router.patch('/due/:dueId/bill-number', roleGuard('SUPER_ADMIN', 'VIEW_ADMIN'), controller.updateDueBillNumber);
 
 
 module.exports = router;
