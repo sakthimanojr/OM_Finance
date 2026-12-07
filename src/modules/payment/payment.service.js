@@ -6,6 +6,7 @@ const receiptService = require('../receipt/receipt.service');
 const notificationService = require('../notification/notification.service');
 const closedLoanService = require('../closedLoan/closedLoan.service');
 const razorpay = require('./razorpay.adapter');
+const { round2 } = require('../../utils/currencyFormatter');
 
 /**
  * Builds a standard UPI deep-link (upi://pay?...) and a QR code data URL for it.
@@ -32,7 +33,16 @@ async function buildUpiIntent(amount, note) {
 async function initiatePayment({ dueId, method, amount }) {
   const due = await prisma.due.findUnique({ where: { id: dueId }, include: { loan: true } });
   if (!due) throw ApiError.notFound('Due not found');
-  if (due.status === 'PAID') throw ApiError.badRequest('This due has already been paid');
+  const dueTotal = Number(due.amount);
+  const alreadyPaid = Number(due.paidAmount || 0);
+  const remaining = Math.max(0, round2(dueTotal - alreadyPaid));
+  if (due.status === 'PAID' || remaining <= 0) {
+    throw ApiError.badRequest('This due has already been paid');
+  }
+  const parsedAmount = round2(Number(amount));
+  if (!parsedAmount || parsedAmount <= 0) {
+    throw ApiError.badRequest('Payment amount must be greater than zero');
+  }
 
   let gatewayOrderId = null;
   let razorpayOrder = null;
@@ -129,10 +139,17 @@ async function _confirmPaymentCore(payment, { upiRefNumber, gatewaySignature, pa
       },
     });
 
+    const existingDue = await tx.due.findUnique({ where: { id: payment.dueId } });
+    const dueTotal = Number(existingDue?.amount || 0);
+    const prevPaid = existingDue && existingDue.status !== 'PAID' ? Number(existingDue.paidAmount || 0) : 0;
+    const paidNow = Number(payment.amount);
+    const newPaidAmount = round2(prevPaid + paidNow);
+    const isFullyPaid = newPaidAmount >= dueTotal - 0.01;
+
     const dueUpdateData = {
-      status: 'PAID',
+      status: isFullyPaid ? 'PAID' : 'MISSED',
       paidDate: effectivePaidAt,
-      paidAmount: payment.amount,
+      paidAmount: newPaidAmount,
       paymentMethod: payment.method,
     };
 
@@ -166,6 +183,8 @@ async function _confirmPaymentCore(payment, { upiRefNumber, gatewaySignature, pa
       if (remainingMissed === 0) {
         // All overdue dues have been cleared — reset loan back to ACTIVE
         await tx.loan.update({ where: { id: payment.loanId }, data: { status: 'ACTIVE' } });
+      } else {
+        await tx.loan.update({ where: { id: payment.loanId }, data: { status: 'OVERDUE' } });
       }
     }
 

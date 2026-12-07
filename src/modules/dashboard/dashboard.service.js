@@ -31,8 +31,8 @@ async function getAdminSummary() {
     }),
     prisma.due.count({ where: { status: 'PENDING' } }),
     prisma.due.count({ where: { status: 'MISSED' } }),
-    prisma.due.aggregate({
-      _sum: { amount: true },
+    prisma.due.findMany({
+      select: { amount: true, paidAmount: true },
       where: { status: { in: ['PENDING', 'MISSED'] } },
     }),
     prisma.loan.findMany({
@@ -48,7 +48,12 @@ async function getAdminSummary() {
 
   const totalDisbursed = Number(totalDisbursedAgg._sum.disbursedAmount || 0);
   const totalCollected = Number(totalCollectedAgg._sum.totalCollection || 0);
-  const totalOutstanding = Number(pendingDuesAgg._sum.amount || 0);
+  const totalOutstanding = Math.round(
+    pendingDuesAgg.reduce(
+      (sum, d) => sum + Math.max(0, Number(d.amount) - Number(d.paidAmount || 0)),
+      0
+    ) * 100
+  ) / 100;
 
   let totalInterestProfit = 0;
   for (const l of allLoans) {
@@ -102,7 +107,7 @@ async function getCustomerSummary(customerId) {
   const totalOutstanding = activeLoans.reduce((sum, loan) => {
     const pendingAmount = loan.dues
       .filter((d) => d.status !== 'PAID')
-      .reduce((s, d) => s + Number(d.amount), 0);
+      .reduce((s, d) => s + Math.max(0, Number(d.amount) - Number(d.paidAmount || 0)), 0);
     return sum + pendingAmount;
   }, 0);
 

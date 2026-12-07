@@ -54,8 +54,10 @@ async function getOverdue() {
   const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const dues = await prisma.due.findMany({
     where: {
-      status: { in: ['PENDING', 'MISSED'] },
-      dueDate: { lt: startOfDay },
+      OR: [
+        { status: 'MISSED' },
+        { status: 'PENDING', dueDate: { lt: startOfDay } },
+      ],
     },
     include: { loan: { include: { customer: true } } },
     orderBy: { loan: { loanNumber: 'asc' } },
@@ -87,9 +89,14 @@ async function markOverdueDues() {
     data: { status: 'MISSED' },
   });
 
-  // 2. Self-heal: If any due has dueDate >= startOfDay (today or future), it must be PENDING, never MISSED
+  // 2. Self-heal: If an untouched due has dueDate >= startOfDay (today or future), it must be PENDING, never MISSED
+  // Partially paid dues (paidAmount > 0) intentionally remain MISSED until full balance is paid.
   await prisma.due.updateMany({
-    where: { status: 'MISSED', dueDate: { gte: startOfDay } },
+    where: {
+      status: 'MISSED',
+      dueDate: { gte: startOfDay },
+      OR: [{ paidAmount: null }, { paidAmount: { lte: 0 } }],
+    },
     data: { status: 'PENDING' },
   });
 
@@ -180,7 +187,8 @@ async function getDuesByCustomer() {
       };
     }
     grouped[loan.id].pendingCount += 1;
-    grouped[loan.id].totalAmount += Number(due.amount);
+    const remaining = Math.max(0, Number(due.amount) - Number(due.paidAmount || 0));
+    grouped[loan.id].totalAmount += remaining;
     grouped[loan.id].dues.push(due);
   }
 

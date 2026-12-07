@@ -88,7 +88,12 @@ async function overdueReport() {
   const now = new Date();
   const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const dues = await prisma.due.findMany({
-    where: { status: { in: ['MISSED', 'PENDING'] }, dueDate: { lt: startOfDay } },
+    where: {
+      OR: [
+        { status: 'MISSED' },
+        { status: 'PENDING', dueDate: { lt: startOfDay } },
+      ],
+    },
     include: { loan: { include: { customer: true } } },
     orderBy: { dueDate: 'asc' },
   });
@@ -113,7 +118,7 @@ async function overdueReport() {
       loanType: due.loan.type,
       dueNumber: due.dueNumber,
       dueDate: due.dueDate.toLocaleDateString('en-IN'),
-      amount: Number(due.amount),
+      amount: Math.max(0, Number(due.amount) - Number(due.paidAmount || 0)),
       daysOverdue,
     });
   });
@@ -171,14 +176,17 @@ async function loanPortfolioJson() {
   const loans = await prisma.loan.findMany({
     include: {
       customer: { select: { id: true, name: true, phone: true } },
-      dues: { select: { status: true, amount: true, dueDate: true } },
+      dues: { select: { status: true, amount: true, paidAmount: true, dueDate: true } },
     },
     orderBy: { createdAt: 'desc' },
   });
 
   const items = loans.map((l) => {
     const pendingDues = l.dues.filter((d) => d.status !== 'PAID');
-    const pendingAmount = pendingDues.reduce((s, d) => s + Number(d.amount), 0);
+    const pendingAmount = pendingDues.reduce(
+      (s, d) => s + Math.max(0, Number(d.amount) - Number(d.paidAmount || 0)),
+      0
+    );
     const interestProfit = Number(l.totalCollection) - Number(l.disbursedAmount);
     const nextDue = pendingDues
       .filter((d) => d.status === 'PENDING')
@@ -289,7 +297,12 @@ async function overdueDetailJson() {
   const now = new Date();
   const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const dues = await prisma.due.findMany({
-    where: { status: { in: ['MISSED', 'PENDING'] }, dueDate: { lt: startOfDay } },
+    where: {
+      OR: [
+        { status: 'MISSED' },
+        { status: 'PENDING', dueDate: { lt: startOfDay } },
+      ],
+    },
     include: {
       loan: {
         select: {
@@ -320,7 +333,8 @@ async function overdueDetailJson() {
         dues: [],
       };
     }
-    customerMap[cid].totalOverdueAmount += Number(due.amount);
+    const remainingAmt = Math.max(0, Number(due.amount) - Number(due.paidAmount || 0));
+    customerMap[cid].totalOverdueAmount += remainingAmt;
     customerMap[cid].missedDuesCount += 1;
     customerMap[cid].maxDaysOverdue = Math.max(customerMap[cid].maxDaysOverdue, daysOverdue);
     customerMap[cid].dues.push({
@@ -329,7 +343,7 @@ async function overdueDetailJson() {
       loanType: due.loan.type,
       dueNumber: due.dueNumber,
       dueDate: due.dueDate,
-      amount: Number(due.amount),
+      amount: remainingAmt,
       status: due.status,
       daysOverdue,
     });
