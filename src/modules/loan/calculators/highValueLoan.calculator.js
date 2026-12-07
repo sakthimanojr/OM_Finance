@@ -3,28 +3,22 @@ const dateHelper = require('../../../utils/dateHelper');
 
 /**
  * High-value loan: full principal disbursed. Interest accrues monthly on the
- * outstanding principal (e.g. 3%/month). Principal can be repaid anytime;
- * a monthly interest-only due is generated until principal is fully closed.
- *
- * This calculator produces the INITIAL schedule at disbursement time.
- * Subsequent recalculation after partial principal repayment is handled by
- * loan.service.recalculateHighValueSchedule(), which regenerates future
- * interest dues based on the new outstanding principal from the repayment
- * date forward (no pro-rating mid-cycle — interest is charged per full
- * month on whatever principal is outstanding at the start of that month).
+ * outstanding principal (e.g. 1%-3%/month) with NO fixed end/deadline.
+ * Starts with Due #1 for the current month's interest at startDate; subsequent
+ * monthly interest dues are added on-demand via `+` until principal is closed.
  *
  * @param {number} principal
  * @param {number} interestRate - monthly percentage, e.g. 3 for 3%/month
  * @param {Date} startDate
- * @param {number} projectedMonths - how many months of interest-only dues to pre-generate (default 12)
+ * @param {number} projectedMonths - initial months to generate (default 1: current month)
  */
-function calculate({ principal, interestRate, startDate, projectedMonths = 12 }) {
+function calculate({ principal, interestRate, startDate, projectedMonths = 1 }) {
   const disbursedAmount = round2(principal);
   const monthlyInterest = round2((principal * interestRate) / 100);
 
   const dueSchedule = [];
   for (let i = 1; i <= projectedMonths; i++) {
-    const dueDate = dateHelper.addMonths(startDate, i);
+    const dueDate = i === 1 ? new Date(startDate) : dateHelper.addMonths(startDate, i - 1);
     dueSchedule.push({ dueNumber: i, dueDate, amount: monthlyInterest, status: 'PENDING' });
   }
 

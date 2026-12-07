@@ -29,6 +29,12 @@ router.post(
   validate(schemas.repayPrincipal),
   controller.repayPrincipal
 );
+router.post(
+  '/:id/next-due',
+  roleGuard('SUPER_ADMIN', 'VIEW_ADMIN'),
+  validate(schemas.loanIdParam),
+  controller.addNextDue
+);
 
 
 module.exports = router;

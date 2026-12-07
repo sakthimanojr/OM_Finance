@@ -84,8 +84,13 @@ async function markOverdueDues() {
   const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
   // 1. Mark dues as MISSED only if their due date is strictly in the past (before today)
+  // Exclude HIGH_VALUE loans because they have no fixed monthly deadline.
   const result = await prisma.due.updateMany({
-    where: { status: 'PENDING', dueDate: { lt: startOfDay } },
+    where: {
+      status: 'PENDING',
+      dueDate: { lt: startOfDay },
+      loan: { type: { not: 'HIGH_VALUE' } },
+    },
     data: { status: 'MISSED' },
   });
 

@@ -89,6 +89,16 @@ async function repayPrincipal(req, res, next) {
   }
 }
 
+async function addNextDue(req, res, next) {
+  try {
+    const due = await loanService.addNextHighValueDue(req.params.id);
+    if (req.audit) await req.audit('ADD_HIGH_VALUE_DUE', 'Due', due.id, { loanId: req.params.id, dueNumber: due.dueNumber });
+    return ApiResponse.created(res, { message: 'Next interest due added', data: due });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function updateLoan(req, res, next) {
   try {
     const loan = await loanService.updateLoan(req.params.id, req.body);
@@ -118,5 +128,5 @@ async function deleteLoan(req, res, next) {
   }
 }
 
-module.exports = { createLoan, updateLoan, getLoan, listLoans, closeLoan, batchCloseLoans, repayPrincipal, nextLoanNumber, deleteLoan };
+module.exports = { createLoan, updateLoan, getLoan, listLoans, closeLoan, batchCloseLoans, repayPrincipal, addNextDue, nextLoanNumber, deleteLoan };
 

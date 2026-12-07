@@ -209,10 +209,13 @@ async function getLoanById(id) {
   if (!['CLOSED', 'COMPLETED'].includes(loan.status) && Array.isArray(loan.dues)) {
     const now = new Date();
     const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const hasOverdueDues = loan.dues.some(
-      (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
-    );
-    const allPaid = loan.dues.length > 0 && loan.dues.every((d) => d.status === 'PAID');
+    const isHighValue = loan.type === 'HIGH_VALUE';
+    const hasOverdueDues = isHighValue
+      ? loan.dues.some((d) => d.status === 'MISSED')
+      : loan.dues.some(
+          (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
+        );
+    const allPaid = !isHighValue && loan.dues.length > 0 && loan.dues.every((d) => d.status === 'PAID');
 
     let correctStatus = loan.status;
     if (allPaid) {
@@ -270,10 +273,13 @@ async function listLoans({ customerId, status, type, page, limit }) {
 
   for (const loan of items) {
     if (!['CLOSED', 'COMPLETED'].includes(loan.status) && Array.isArray(loan.dues)) {
-      const hasOverdueDues = loan.dues.some(
-        (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
-      );
-      const allPaid = loan.dues.length > 0 && loan.dues.every((d) => d.status === 'PAID');
+      const isHighValue = loan.type === 'HIGH_VALUE';
+      const hasOverdueDues = isHighValue
+        ? loan.dues.some((d) => d.status === 'MISSED')
+        : loan.dues.some(
+            (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
+          );
+      const allPaid = !isHighValue && loan.dues.length > 0 && loan.dues.every((d) => d.status === 'PAID');
 
       let correctStatus = loan.status;
       if (allPaid) {
@@ -439,44 +445,87 @@ async function repayPrincipal(id, amount, paymentMethod) {
     throw ApiError.badRequest('Principal repayment is only applicable to high-value loans');
   }
 
-  const paidPrincipalSoFar = loan.totalCollection ? Number(loan.totalCollection) : 0;
+  const interestPaidSoFar = loan.dues.reduce((s, d) => s + Number(d.paidAmount || 0), 0);
+  const paidPrincipalSoFar = Math.max(0, round2(Number(loan.totalCollection || 0) - interestPaidSoFar));
   const outstanding = round2(Number(loan.principal) - paidPrincipalSoFar);
   if (amount > outstanding) {
     throw ApiError.badRequest(`Amount exceeds outstanding principal of ${outstanding}`);
   }
 
   const newOutstanding = round2(outstanding - amount);
-  const newTotalCollection = round2(paidPrincipalSoFar + amount);
+  const newTotalCollection = round2(Number(loan.totalCollection || 0) + amount);
 
   return prisma.$transaction(async (tx) => {
+    const newMonthlyInterest = newOutstanding > 0
+      ? highValueCalc.recalculateInterest({
+          outstandingPrincipal: newOutstanding,
+          interestRate: Number(loan.interestRate),
+        })
+      : 0;
+
     const updated = await tx.loan.update({
       where: { id },
       data: {
         totalCollection: newTotalCollection,
+        installmentAmount: newOutstanding > 0 ? newMonthlyInterest : loan.installmentAmount,
         status: newOutstanding <= 0 ? 'COMPLETED' : loan.status,
       },
     });
 
     if (newOutstanding > 0) {
-      const newMonthlyInterest = highValueCalc.recalculateInterest({
-        outstandingPrincipal: newOutstanding,
-        interestRate: Number(loan.interestRate),
-      });
-
-      // Update all future PENDING dues to reflect new interest amount
+      // Update all unpaid dues to reflect new interest amount
       await tx.due.updateMany({
-        where: { loanId: id, status: 'PENDING' },
+        where: { loanId: id, status: { in: ['PENDING', 'MISSED'] } },
         data: { amount: newMonthlyInterest },
       });
     } else {
       // Fully repaid — cancel remaining pending interest dues
       await tx.due.updateMany({
-        where: { loanId: id, status: 'PENDING' },
+        where: { loanId: id, status: { in: ['PENDING', 'MISSED'] } },
         data: { status: 'PAID', paidDate: new Date(), paidAmount: 0, remarks: 'Waived — loan closed early' },
       });
     }
 
     return updated;
+  });
+}
+
+/**
+ * Adds the next monthly interest due for an open-ended HIGH_VALUE loan
+ * (no 12-month end limit / no deadline).
+ */
+async function addNextHighValueDue(id) {
+  const loan = await getLoanById(id);
+  if (loan.type !== 'HIGH_VALUE') {
+    throw ApiError.badRequest('Next due creation is only applicable to high-value loans');
+  }
+  if (['CLOSED', 'COMPLETED'].includes(loan.status)) {
+    throw ApiError.badRequest('Cannot add due to a closed or completed loan');
+  }
+
+  const sortedDues = [...loan.dues].sort((a, b) => a.dueNumber - b.dueNumber);
+  const lastDue = sortedDues[sortedDues.length - 1];
+  const nextDueNumber = lastDue ? lastDue.dueNumber + 1 : 1;
+  const nextDueDate = lastDue
+    ? dateHelper.addMonths(new Date(lastDue.dueDate), 1)
+    : new Date(loan.startDate);
+
+  const interestPaidSoFar = loan.dues.reduce((s, d) => s + Number(d.paidAmount || 0), 0);
+  const paidPrincipalSoFar = Math.max(0, round2(Number(loan.totalCollection || 0) - interestPaidSoFar));
+  const outstandingPrincipal = Math.max(0, round2(Number(loan.principal) - paidPrincipalSoFar));
+  const monthlyInterest = highValueCalc.recalculateInterest({
+    outstandingPrincipal,
+    interestRate: Number(loan.interestRate),
+  });
+
+  return prisma.due.create({
+    data: {
+      loanId: loan.id,
+      dueNumber: nextDueNumber,
+      dueDate: nextDueDate,
+      amount: monthlyInterest,
+      status: 'PENDING',
+    },
   });
 }
 
@@ -584,7 +633,10 @@ async function updateLoan(id, payload) {
   };
 
   const calcDueDate = (typeStr, start, dueNum) => {
-    if (typeStr === 'MONTHLY' || typeStr === 'HIGH_VALUE') {
+    if (typeStr === 'HIGH_VALUE') {
+      return dueNum <= 1 ? new Date(start) : dateHelper.addMonths(start, dueNum - 1);
+    }
+    if (typeStr === 'MONTHLY') {
       return dateHelper.addMonths(start, dueNum);
     }
     return dateHelper.addWeeks(start, dueNum);
@@ -730,7 +782,9 @@ async function updateLoan(id, payload) {
           dueNumber: d.dueNumber,
           dueDate: d.dueDate,
           amount: d.amount,
-          status: d.dueDate < todayStart ? 'MISSED' : 'PENDING',
+          status: effectiveType === 'HIGH_VALUE'
+            ? 'PENDING'
+            : (d.dueDate < todayStart ? 'MISSED' : 'PENDING'),
         })),
       });
 
@@ -752,7 +806,8 @@ async function updateLoan(id, payload) {
     } else {
       // Some dues already paid: preserve paid dues' payment records while updating amounts & due dates
       if (effectiveType === 'HIGH_VALUE') {
-        const paidPrincipalSoFar = loan.totalCollection ? Number(loan.totalCollection) : 0;
+        const interestPaidSoFar = loan.dues.reduce((s, d) => s + Number(d.paidAmount || 0), 0);
+        const paidPrincipalSoFar = Math.max(0, round2(Number(loan.totalCollection || 0) - interestPaidSoFar));
         const newOutstanding = Math.max(0, round2(newPrincipal - paidPrincipalSoFar));
         const newMonthlyInterest = highValueCalc.recalculateInterest({
           outstandingPrincipal: newOutstanding,
@@ -765,7 +820,6 @@ async function updateLoan(id, payload) {
           const updateData = { dueDate: newDueDate };
           if (due.status !== 'PAID') {
             updateData.amount = newMonthlyInterest;
-            updateData.status = newDueDate < todayStart ? 'MISSED' : 'PENDING';
           }
           await tx.due.update({
             where: { id: due.id },
@@ -975,5 +1029,5 @@ async function deleteLoan(id) {
   });
 }
 
-module.exports = { createLoan, updateLoan, getLoanById, listLoans, closeLoan, settleAndCloseLoans, repayPrincipal, getNextLoanNumber, deleteLoan };
+module.exports = { createLoan, updateLoan, getLoanById, listLoans, closeLoan, settleAndCloseLoans, repayPrincipal, addNextHighValueDue, getNextLoanNumber, deleteLoan };
 

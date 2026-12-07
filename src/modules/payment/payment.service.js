@@ -166,19 +166,22 @@ async function _confirmPaymentCore(payment, { upiRefNumber, gatewaySignature, pa
     const remainingPending = await tx.due.count({
       where: { loanId: payment.loanId, status: { in: ['PENDING', 'MISSED'] } },
     });
-    if (remainingPending === 0) {
+    const isHighValue = payment.loan?.type === 'HIGH_VALUE';
+    if (!isHighValue && remainingPending === 0) {
       await tx.loan.update({ where: { id: payment.loanId }, data: { status: 'COMPLETED' } });
     } else {
       const startOfDay = new Date();
       startOfDay.setHours(0, 0, 0, 0);
       const remainingMissed = await tx.due.count({
-        where: {
-          loanId: payment.loanId,
-          OR: [
-            { status: 'MISSED' },
-            { status: 'PENDING', dueDate: { lt: startOfDay } },
-          ],
-        },
+        where: isHighValue
+          ? { loanId: payment.loanId, status: 'MISSED' }
+          : {
+              loanId: payment.loanId,
+              OR: [
+                { status: 'MISSED' },
+                { status: 'PENDING', dueDate: { lt: startOfDay } },
+              ],
+            },
       });
       if (remainingMissed === 0) {
         // All overdue dues have been cleared — reset loan back to ACTIVE
@@ -188,7 +191,7 @@ async function _confirmPaymentCore(payment, { upiRefNumber, gatewaySignature, pa
       }
     }
 
-    return { updatedPayment, loanCompleted: remainingPending === 0 };
+    return { updatedPayment, loanCompleted: !isHighValue && remainingPending === 0 };
   });
 
   const receipt = await receiptService.generateReceipt(result.updatedPayment.id);

@@ -62,10 +62,13 @@ function sanitizeCustomer(customer) {
     const dues = Array.isArray(loan.dues) ? loan.dues : [];
     if (dues.length === 0) return loan;
 
-    const hasOverdueDues = dues.some(
-      (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
-    );
-    const allPaid = dues.every((d) => d.status === 'PAID');
+    const isHighValue = loan.type === 'HIGH_VALUE';
+    const hasOverdueDues = isHighValue
+      ? dues.some((d) => d.status === 'MISSED')
+      : dues.some(
+          (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
+        );
+    const allPaid = !isHighValue && dues.every((d) => d.status === 'PAID');
 
     let correctedStatus = loan.status;
     if (allPaid) {
@@ -184,10 +187,13 @@ async function listCustomers({ search, status, page, limit }) {
     // Self-heal loan status dynamically from dues
     let correctedStatus = loan.status;
     if (!['CLOSED', 'COMPLETED'].includes(loan.status) && Array.isArray(loan.dues) && loan.dues.length > 0) {
-      const hasOverdueDues = loan.dues.some(
-        (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
-      );
-      const allPaid = loan.dues.every((d) => d.status === 'PAID');
+      const isHighValue = loan.type === 'HIGH_VALUE';
+      const hasOverdueDues = isHighValue
+        ? loan.dues.some((d) => d.status === 'MISSED')
+        : loan.dues.some(
+            (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
+          );
+      const allPaid = !isHighValue && loan.dues.every((d) => d.status === 'PAID');
       if (allPaid) {
         correctedStatus = 'COMPLETED';
       } else if (hasOverdueDues) {
