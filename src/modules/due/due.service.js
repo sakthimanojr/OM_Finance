@@ -1,5 +1,6 @@
 const prisma = require('../../config/database');
 const ApiError = require('../../utils/apiError');
+const dateHelper = require('../../utils/dateHelper');
 
 function applyDueLoanBorrower(due) {
   if (due?.loan?.customer) {
@@ -37,12 +38,15 @@ async function listDues({ loanId, customerId, status, fromDate, toDate, page = 1
 }
 
 async function getUpcoming(days = 7) {
-  const now = new Date();
-  const future = new Date();
-  future.setDate(now.getDate() + days);
+  const startOfDay = dateHelper.startOfISTDay();
+  const future = dateHelper.addDays(dateHelper.endOfISTDay(), days);
 
   const dues = await prisma.due.findMany({
-    where: { status: 'PENDING', dueDate: { gte: now, lte: future } },
+    where: {
+      status: 'PENDING',
+      dueDate: { gte: startOfDay, lte: future },
+      loan: { status: { notIn: ['CLOSED', 'COMPLETED'] } },
+    },
     include: { loan: { include: { customer: true } } },
     orderBy: { dueDate: 'asc' },
   });
@@ -50,14 +54,14 @@ async function getUpcoming(days = 7) {
 }
 
 async function getOverdue() {
-  const now = new Date();
-  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfDay = dateHelper.startOfISTDay();
   const dues = await prisma.due.findMany({
     where: {
       OR: [
         { status: 'MISSED' },
         { status: 'PENDING', dueDate: { lt: startOfDay } },
       ],
+      loan: { status: { notIn: ['CLOSED', 'COMPLETED'] } },
     },
     include: { loan: { include: { customer: true } } },
     orderBy: { loan: { loanNumber: 'asc' } },
@@ -80,8 +84,7 @@ async function getDueById(id) {
  * Synchronizes loan OVERDUE/ACTIVE statuses accordingly.
  */
 async function markOverdueDues() {
-  const now = new Date();
-  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfDay = dateHelper.startOfISTDay();
 
   // 1. Mark dues as MISSED only if their due date is strictly in the past (before today)
   // Exclude HIGH_VALUE loans because they have no fixed monthly deadline.
@@ -140,14 +143,14 @@ async function markOverdueDues() {
  * Returns all pending/missed dues due exactly today.
  */
 async function getTodaysDues() {
-  const now = new Date();
-  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+  const startOfDay = dateHelper.startOfISTDay();
+  const endOfDay = dateHelper.endOfISTDay();
 
   const dues = await prisma.due.findMany({
     where: {
       status: { in: ['PENDING', 'MISSED'] },
       dueDate: { gte: startOfDay, lte: endOfDay },
+      loan: { status: { notIn: ['CLOSED', 'COMPLETED'] } },
     },
     include: { loan: { include: { customer: { select: { id: true, name: true, phone: true } } } } },
     orderBy: { loan: { loanNumber: 'asc' } },
@@ -160,16 +163,16 @@ async function getTodaysDues() {
  * Each item includes customer & loan info and a count + list of pending dues.
  */
 async function getDuesByCustomer() {
-  const now = new Date();
-  const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+  const endOfDay = dateHelper.endOfISTDay();
 
   const dues = await prisma.due.findMany({
-    where: { 
+    where: {
       status: { in: ['PENDING', 'MISSED'] },
-      dueDate: { lte: endOfDay }
+      dueDate: { lte: endOfDay },
+      loan: { status: { notIn: ['CLOSED', 'COMPLETED'] } },
     },
-    include: { loan: { include: { customer: { select: { id: true, name: true, phone: true } } } } },
-    orderBy: { loan: { loanNumber: 'asc' } },
+    include: { loan: { include: { customer: { select: { id: true, name: true, phone: true, email: true } } } } },
+    orderBy: [{ loan: { loanNumber: 'asc' } }, { dueNumber: 'asc' }],
   });
 
   // Group by loan so every loan appears individually even if phone/name matches
@@ -184,14 +187,24 @@ async function getDuesByCustomer() {
         customerId: customer.id,
         customerName: loan.borrowerName || customer.name,
         customerPhone: loan.borrowerPhone || customer.phone,
+        customerEmail: customer.email || null,
         loanId: loan.id,
         loanNumber: loan.loanNumber || null,
+        loanType: loan.type || null,
+        loanStatus: loan.status || null,
+        principal: Number(loan.principal || 0),
         pendingCount: 0,
+        pendingDueNumbers: [],
         totalAmount: 0,
+        oldestDueDate: due.dueDate,
         dues: [],
       };
     }
     grouped[loan.id].pendingCount += 1;
+    grouped[loan.id].pendingDueNumbers.push(due.dueNumber);
+    if (due.dueDate && (!grouped[loan.id].oldestDueDate || new Date(due.dueDate) < new Date(grouped[loan.id].oldestDueDate))) {
+      grouped[loan.id].oldestDueDate = due.dueDate;
+    }
     const remaining = Math.max(0, Number(due.amount) - Number(due.paidAmount || 0));
     grouped[loan.id].totalAmount += remaining;
     grouped[loan.id].dues.push(due);

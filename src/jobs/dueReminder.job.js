@@ -1,26 +1,46 @@
 const cron = require('node-cron');
-const prisma = require('../config/database');
+const env = require('../config/env');
+const dueService = require('../modules/due/due.service');
 const notificationService = require('../modules/notification/notification.service');
 const logger = require('../utils/logger');
 
 async function runDueReminders() {
-  const dues = await require('../modules/due/due.service').getUpcoming(2); // remind 2 days before
-  for (const due of dues) {
+  await dueService.markOverdueDues();
+  const dueListers = await dueService.getDuesByCustomer();
+
+  let sentCount = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
+
+  for (const loanDueGroup of dueListers) {
     try {
-      await notificationService.sendDueReminder(due.loan.customer, due);
+      const res = await notificationService.sendDailyLoanDueNotification(loanDueGroup);
+      if (res?.skipped) skippedCount += 1;
+      else if (res?.smsStatus === 'FAILED') failedCount += 1;
+      else sentCount += 1;
     } catch (err) {
-      logger.error(`Failed to send due reminder for due ${due.id}: ${err.message}`);
+      failedCount += 1;
+      logger.error(
+        `Daily due SMS failed for ${loanDueGroup.customerName} (${loanDueGroup.loanNumber || loanDueGroup.loanId}): ${err.message}`
+      );
     }
   }
-  logger.info(`Due reminder job processed ${dues.length} upcoming due(s).`);
+
+  logger.info(
+    `Daily due SMS job completed: ${dueListers.length} loan(s), ${sentCount} processed, ${skippedCount} skipped, ${failedCount} failed.`
+  );
+  return { total: dueListers.length, sentCount, skippedCount, failedCount };
 }
 
 function scheduleDueReminderJob() {
-  // Runs every day at 9:00 AM server time
-  cron.schedule('0 9 * * *', () => {
-    runDueReminders().catch((err) => logger.error(`Due reminder job failed: ${err.message}`));
-  });
-  logger.info('Due reminder job scheduled (daily 09:00).');
+  cron.schedule(
+    env.SMS_DAILY_CRON,
+    () => {
+      runDueReminders().catch((err) => logger.error(`Due reminder job failed: ${err.message}`));
+    },
+    { timezone: env.SMS_TIMEZONE }
+  );
+  logger.info(`Due reminder job scheduled (${env.SMS_DAILY_CRON} ${env.SMS_TIMEZONE}).`);
 }
 
 module.exports = { scheduleDueReminderJob, runDueReminders };

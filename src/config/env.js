@@ -61,9 +61,17 @@ const env = {
   CLOUDINARY_API_KEY: process.env.CLOUDINARY_API_KEY || '',
   CLOUDINARY_API_SECRET: process.env.CLOUDINARY_API_SECRET || '',
 
+  FINANCE_NAME: process.env.FINANCE_NAME || 'OM Finance',
+
   SMS_PROVIDER: process.env.SMS_PROVIDER || 'none',
   SMS_API_KEY: process.env.SMS_API_KEY,
   SMS_SENDER_ID: process.env.SMS_SENDER_ID,
+  SMS_TIMEZONE: process.env.SMS_TIMEZONE || 'Asia/Kolkata',
+  SMS_DAILY_CRON: process.env.SMS_DAILY_CRON || '0 9 * * *',
+  SMS_FAST2SMS_ROUTE: process.env.SMS_FAST2SMS_ROUTE || '',
+  SMS_DLT_TEMPLATE_ID: process.env.SMS_DLT_TEMPLATE_ID || '',
+  SMS_DEVICE_ID: process.env.SMS_DEVICE_ID || '',
+  TWILIO_ACCOUNT_SID: process.env.TWILIO_ACCOUNT_SID || '',
 
   UPI_ID: process.env.UPI_ID || 'merchant@upi',
   UPI_PAYEE_NAME: process.env.UPI_PAYEE_NAME || 'Finance Company',
