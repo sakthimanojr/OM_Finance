@@ -6,6 +6,7 @@ const receiptService = require('../receipt/receipt.service');
 const notificationService = require('../notification/notification.service');
 const closedLoanService = require('../closedLoan/closedLoan.service');
 const razorpay = require('./razorpay.adapter');
+const dateHelper = require('../../utils/dateHelper');
 const { round2 } = require('../../utils/currencyFormatter');
 
 /**
@@ -117,6 +118,99 @@ async function confirmPaymentByOrderId(gatewayOrderId, { razorpayPaymentId, gate
   return _confirmPaymentCore(payment, { upiRefNumber: razorpayPaymentId, gatewaySignature });
 }
 
+async function _applyDueAndLoanUpdate(
+  tx,
+  { dueId, loanId, loanType, paidNow, effectivePaidAt, paymentMethod }
+) {
+  const existingDue = await tx.due.findUnique({ where: { id: dueId } });
+  const dueTotal = Number(existingDue?.amount || 0);
+  const prevPaid = existingDue && existingDue.status !== 'PAID' ? Number(existingDue.paidAmount || 0) : 0;
+  const newPaidAmount = round2(prevPaid + Number(paidNow));
+  const isFullyPaid = newPaidAmount >= dueTotal - 0.01;
+
+  const updatedDue = await tx.due.update({
+    where: { id: dueId },
+    data: {
+      status: isFullyPaid ? 'PAID' : 'MISSED',
+      paidDate: effectivePaidAt,
+      paidAmount: newPaidAmount,
+      paymentMethod,
+    },
+  });
+
+  await tx.loan.update({
+    where: { id: loanId },
+    data: { totalCollection: { increment: paidNow } },
+  });
+
+  const remainingPending = await tx.due.count({
+    where: { loanId, status: { in: ['PENDING', 'MISSED'] } },
+  });
+  const isHighValue = loanType === 'HIGH_VALUE';
+  if (!isHighValue && remainingPending === 0) {
+    await tx.loan.update({ where: { id: loanId }, data: { status: 'COMPLETED' } });
+  } else {
+    const startOfDay = dateHelper.startOfISTDay();
+    const remainingMissed = await tx.due.count({
+      where: isHighValue
+        ? { loanId, status: 'MISSED' }
+        : {
+            loanId,
+            OR: [
+              { status: 'MISSED' },
+              { status: 'PENDING', dueDate: { lt: startOfDay } },
+            ],
+          },
+    });
+    await tx.loan.update({
+      where: { id: loanId },
+      data: { status: remainingMissed === 0 ? 'ACTIVE' : 'OVERDUE' },
+    });
+  }
+
+  return { updatedDue, loanCompleted: !isHighValue && remainingPending === 0 };
+}
+
+async function _finalizePaymentSideEffects({
+  payments,
+  totalPaidNow,
+  loanId,
+  customer,
+  loanCompleted,
+}) {
+  let primaryReceipt = null;
+  for (const p of payments) {
+    const rec = await receiptService.generateReceipt(p.id);
+    if (!primaryReceipt) primaryReceipt = rec;
+  }
+
+  if (customer) {
+    await notificationService.sendPaymentSuccess(
+      customer,
+      { ...payments[0], amount: totalPaidNow },
+      primaryReceipt?.receiptNumber || ''
+    );
+  }
+
+  if (loanCompleted) {
+    try {
+      await closedLoanService.createSnapshot(loanId);
+      if (customer?.id) {
+        await notificationService.sendManual(
+          customer.id,
+          `Your loan has been fully repaid and closed. Thank you for your timely payments!`,
+          'SMS'
+        );
+      }
+    } catch (archiveErr) {
+      const logger = require('../../utils/logger');
+      logger.error(`Failed to archive closed loan ${loanId}: ${archiveErr.message}`);
+    }
+  }
+
+  return primaryReceipt;
+}
+
 async function _confirmPaymentCore(payment, { upiRefNumber, gatewaySignature, paidAt } = {}) {
   if (payment.status === 'SUCCESS') {
     // Idempotent: webhooks can be delivered more than once.
@@ -139,82 +233,131 @@ async function _confirmPaymentCore(payment, { upiRefNumber, gatewaySignature, pa
       },
     });
 
-    const existingDue = await tx.due.findUnique({ where: { id: payment.dueId } });
-    const dueTotal = Number(existingDue?.amount || 0);
-    const prevPaid = existingDue && existingDue.status !== 'PAID' ? Number(existingDue.paidAmount || 0) : 0;
-    const paidNow = Number(payment.amount);
-    const newPaidAmount = round2(prevPaid + paidNow);
-    const isFullyPaid = newPaidAmount >= dueTotal - 0.01;
-
-    const dueUpdateData = {
-      status: isFullyPaid ? 'PAID' : 'MISSED',
-      paidDate: effectivePaidAt,
-      paidAmount: newPaidAmount,
+    const { loanCompleted } = await _applyDueAndLoanUpdate(tx, {
+      dueId: payment.dueId,
+      loanId: payment.loanId,
+      loanType: payment.loan?.type,
+      paidNow: Number(payment.amount),
+      effectivePaidAt,
       paymentMethod: payment.method,
-    };
-
-    await tx.due.update({
-      where: { id: payment.dueId },
-      data: dueUpdateData,
     });
 
-    await tx.loan.update({
-      where: { id: payment.loanId },
-      data: { totalCollection: { increment: payment.amount } },
-    });
-
-    const remainingPending = await tx.due.count({
-      where: { loanId: payment.loanId, status: { in: ['PENDING', 'MISSED'] } },
-    });
-    const isHighValue = payment.loan?.type === 'HIGH_VALUE';
-    if (!isHighValue && remainingPending === 0) {
-      await tx.loan.update({ where: { id: payment.loanId }, data: { status: 'COMPLETED' } });
-    } else {
-      const startOfDay = new Date();
-      startOfDay.setHours(0, 0, 0, 0);
-      const remainingMissed = await tx.due.count({
-        where: isHighValue
-          ? { loanId: payment.loanId, status: 'MISSED' }
-          : {
-              loanId: payment.loanId,
-              OR: [
-                { status: 'MISSED' },
-                { status: 'PENDING', dueDate: { lt: startOfDay } },
-              ],
-            },
-      });
-      if (remainingMissed === 0) {
-        // All overdue dues have been cleared — reset loan back to ACTIVE
-        await tx.loan.update({ where: { id: payment.loanId }, data: { status: 'ACTIVE' } });
-      } else {
-        await tx.loan.update({ where: { id: payment.loanId }, data: { status: 'OVERDUE' } });
-      }
-    }
-
-    return { updatedPayment, loanCompleted: !isHighValue && remainingPending === 0 };
+    return { updatedPayment, loanCompleted };
   });
 
-  const receipt = await receiptService.generateReceipt(result.updatedPayment.id);
-  await notificationService.sendPaymentSuccess(payment.customer, result.updatedPayment, receipt.receiptNumber);
-
-  // Auto-archive the loan if all dues are now paid
-  if (result.loanCompleted) {
-    try {
-      await closedLoanService.createSnapshot(payment.loanId);
-      // Send loan closure notification to customer
-      await notificationService.sendManual(
-        payment.customer.id,
-        `Your loan has been fully repaid and closed. Thank you for your timely payments!`,
-        'SMS'
-      );
-    } catch (archiveErr) {
-      // Don't fail the payment confirmation if archival has an issue
-      const logger = require('../../utils/logger');
-      logger.error(`Failed to archive closed loan ${payment.loanId}: ${archiveErr.message}`);
-    }
-  }
+  const receipt = await _finalizePaymentSideEffects({
+    payments: [result.updatedPayment],
+    totalPaidNow: Number(result.updatedPayment.amount),
+    loanId: payment.loanId,
+    customer: payment.customer,
+    loanCompleted: result.loanCompleted,
+  });
 
   return { payment: result.updatedPayment, receipt };
+}
+
+/**
+ * Atomically collects a split (or single-channel) due payment across Cash (Bag)
+ * and Account/Bank Transfer (UPI), creating separate Payment rows for daybook
+ * accounting while recording the combined paid amount on the Due.
+ */
+async function collectSplitPayment({
+  dueId,
+  cashAmount = 0,
+  accountAmount = 0,
+  upiRefNumber = null,
+  paidAt = null,
+}) {
+  const due = await prisma.due.findUnique({
+    where: { id: dueId },
+    include: { loan: { include: { customer: true } } },
+  });
+  if (!due) throw ApiError.notFound('Due not found');
+
+  const dueTotal = Number(due.amount);
+  const alreadyPaid = Number(due.paidAmount || 0);
+  const remaining = Math.max(0, round2(dueTotal - alreadyPaid));
+  if (due.status === 'PAID' || remaining <= 0) {
+    throw ApiError.badRequest('This due has already been paid');
+  }
+
+  const cash = round2(Math.max(0, Number(cashAmount) || 0));
+  const account = round2(Math.max(0, Number(accountAmount) || 0));
+  const totalPaid = round2(cash + account);
+  if (totalPaid <= 0) {
+    throw ApiError.badRequest('Total payment amount (cash + account) must be greater than zero');
+  }
+
+  const effectivePaidAt = (paidAt && !isNaN(new Date(paidAt).getTime()))
+    ? new Date(paidAt)
+    : new Date();
+
+  const dueMethod = cash > 0 && account > 0
+    ? (cash >= account ? 'CASH' : 'BANK_TRANSFER')
+    : (cash > 0 ? 'CASH' : 'BANK_TRANSFER');
+
+  const result = await prisma.$transaction(async (tx) => {
+    const createdPayments = [];
+    if (cash > 0) {
+      const cashPayment = await tx.payment.create({
+        data: {
+          dueId,
+          loanId: due.loanId,
+          customerId: due.loan.customerId,
+          amount: cash,
+          method: 'CASH',
+          status: 'SUCCESS',
+          paidAt: effectivePaidAt,
+        },
+      });
+      createdPayments.push(cashPayment);
+    }
+
+    if (account > 0) {
+      const accountPayment = await tx.payment.create({
+        data: {
+          dueId,
+          loanId: due.loanId,
+          customerId: due.loan.customerId,
+          amount: account,
+          method: 'BANK_TRANSFER',
+          status: 'SUCCESS',
+          paidAt: effectivePaidAt,
+          upiRefNumber: upiRefNumber || null,
+        },
+      });
+      createdPayments.push(accountPayment);
+    }
+
+    const { updatedDue, loanCompleted } = await _applyDueAndLoanUpdate(tx, {
+      dueId,
+      loanId: due.loanId,
+      loanType: due.loan?.type,
+      paidNow: totalPaid,
+      effectivePaidAt,
+      paymentMethod: dueMethod,
+    });
+
+    return { createdPayments, updatedDue, loanCompleted };
+  });
+
+  const receipt = await _finalizePaymentSideEffects({
+    payments: result.createdPayments,
+    totalPaidNow: totalPaid,
+    loanId: due.loanId,
+    customer: due.loan.customer,
+    loanCompleted: result.loanCompleted,
+  });
+
+  return {
+    payment: result.createdPayments[0],
+    payments: result.createdPayments,
+    due: result.updatedDue,
+    receipt,
+    cashAmount: cash,
+    accountAmount: account,
+    totalPaid,
+  };
 }
 
 async function listPayments({ customerId, loanId, status, page, limit }) {
@@ -258,6 +401,7 @@ module.exports = {
   initiatePayment,
   confirmPayment,
   confirmPaymentByOrderId,
+  collectSplitPayment,
   listPayments,
   getPaymentById,
 };

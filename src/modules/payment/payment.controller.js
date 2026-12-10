@@ -41,6 +41,30 @@ async function confirm(req, res, next) {
   }
 }
 
+async function collectSplit(req, res, next) {
+  try {
+    const { dueId, cashAmount, accountAmount, upiRefNumber, paidAt } = req.body;
+    const result = await paymentService.collectSplitPayment({
+      dueId,
+      cashAmount,
+      accountAmount,
+      upiRefNumber,
+      paidAt: paidAt ? new Date(paidAt) : undefined,
+    });
+    if (req.audit) {
+      await req.audit('COLLECT_SPLIT_PAYMENT', 'Due', dueId, {
+        cashAmount: result.cashAmount,
+        accountAmount: result.accountAmount,
+        totalPaid: result.totalPaid,
+        paidAt,
+      });
+    }
+    return ApiResponse.success(res, { statusCode: 201, message: 'Payment collected', data: result });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function listPayments(req, res, next) {
   try {
     const query = { ...req.query };
@@ -110,4 +134,4 @@ async function razorpayWebhook(req, res, next) {
   }
 }
 
-module.exports = { initiate, confirm, listPayments, getPayment, razorpayWebhook };
+module.exports = { initiate, confirm, collectSplit, listPayments, getPayment, razorpayWebhook };

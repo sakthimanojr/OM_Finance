@@ -16,6 +16,22 @@ const confirm = {
   }),
 };
 
+const collectSplit = {
+  body: Joi.object({
+    dueId: Joi.string().uuid().required(),
+    cashAmount: Joi.number().min(0).default(0),
+    accountAmount: Joi.number().min(0).default(0),
+    upiRefNumber: Joi.string().max(100).optional(),
+    paidAt: Joi.string().isoDate().optional(),
+  }).custom((val, helpers) => {
+    const total = (Number(val.cashAmount) || 0) + (Number(val.accountAmount) || 0);
+    if (total <= 0) {
+      return helpers.message('Total payment amount (cash + account) must be greater than zero');
+    }
+    return val;
+  }),
+};
+
 const listPayments = {
   query: Joi.object({
     customerId: Joi.string().uuid().optional(),
@@ -27,4 +43,4 @@ const listPayments = {
   }),
 };
 
-module.exports = { initiate, confirm, listPayments };
+module.exports = { initiate, confirm, collectSplit, listPayments };

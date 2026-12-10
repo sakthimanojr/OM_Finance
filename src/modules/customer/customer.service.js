@@ -3,6 +3,15 @@ const prisma = require('../../config/database');
 const ApiError = require('../../utils/apiError');
 const { encrypt, decrypt, maskAadhaar } = require('../../utils/encryption');
 
+function safeDecrypt(val) {
+  if (!val) return null;
+  try {
+    return decrypt(val);
+  } catch (_) {
+    return null;
+  }
+}
+
 async function createCustomer(payload) {
   const existingUser = await prisma.user.findUnique({ where: { phone: payload.phone } });
   if (existingUser) throw ApiError.conflict('A user with this phone number already exists');
@@ -101,7 +110,8 @@ function sanitizeCustomer(customer) {
   return {
     ...rest,
     status: effectiveStatus,
-    pan: panEncrypted ? decrypt(panEncrypted) : null,
+    pan: panEncrypted ? safeDecrypt(panEncrypted) : null,
+    aadhaar: aadhaarEncrypted ? safeDecrypt(aadhaarEncrypted) : null,
     loans: correctedLoans,
     loanId: latestLoan?.id || null,
     activeLoanId: activeLoan?.id || null,

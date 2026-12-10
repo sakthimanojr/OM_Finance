@@ -16,6 +16,7 @@ router.use(authMiddleware);
 router.post('/initiate', validate(schemas.initiate), controller.initiate);
 // Manual confirmation by an admin after verifying funds received (fallback path — see payment.service.js).
 router.post('/confirm', roleGuard('SUPER_ADMIN', 'VIEW_ADMIN'), validate(schemas.confirm), controller.confirm);
+router.post('/collect-split', roleGuard('SUPER_ADMIN', 'VIEW_ADMIN'), validate(schemas.collectSplit), controller.collectSplit);
 router.get('/', validate(schemas.listPayments), controller.listPayments);
 router.get('/:id', controller.getPayment);
 

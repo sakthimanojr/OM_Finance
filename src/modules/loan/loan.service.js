@@ -7,6 +7,16 @@ const monthlyCalc = require('./calculators/monthlyEmiLoan.calculator');
 const highValueCalc = require('./calculators/highValueLoan.calculator');
 const { round2 } = require('../../utils/currencyFormatter');
 const dateHelper = require('../../utils/dateHelper');
+const { decrypt } = require('../../utils/encryption');
+
+function safeDecrypt(val) {
+  if (!val) return null;
+  try {
+    return decrypt(val);
+  } catch (_) {
+    return null;
+  }
+}
 
 function normalizeLoanNumber(val) {
   return String(val || '').replace(/[\s-]+/g, '').toLowerCase();
@@ -15,6 +25,14 @@ function normalizeLoanNumber(val) {
 function applyLoanBorrower(loan) {
   if (!loan) return loan;
   if (loan.customer) {
+    const { aadhaarEncrypted, panEncrypted, ...customerRest } = loan.customer;
+    const decryptedPan = panEncrypted ? safeDecrypt(panEncrypted) : customerRest.pan || null;
+    const decryptedAadhaar = aadhaarEncrypted ? safeDecrypt(aadhaarEncrypted) : customerRest.aadhaar || null;
+    loan.customer = {
+      ...customerRest,
+      ...(decryptedPan !== null ? { pan: decryptedPan } : {}),
+      ...(decryptedAadhaar !== null ? { aadhaar: decryptedAadhaar } : {}),
+    };
     if (loan.borrowerName) loan.customer.name = loan.borrowerName;
     if (loan.borrowerPhone) loan.customer.phone = loan.borrowerPhone;
   }
@@ -189,14 +207,30 @@ async function getLoanById(id) {
   const loan = await prisma.loan.findUnique({
     where: { id },
     include: {
-      customer: { select: { id: true, name: true, phone: true, email: true } },
+      customer: {
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          email: true,
+          fatherName: true,
+          address: true,
+          aadhaarLast4: true,
+          aadhaarEncrypted: true,
+          panEncrypted: true,
+          occupation: true,
+          monthlyIncome: true,
+          guarantorName: true,
+          guarantorPhone: true,
+          emergencyContact: true,
+        },
+      },
       dues: {
         orderBy: { dueNumber: 'asc' },
         include: {
           payments: {
             where: { status: 'SUCCESS' },
             orderBy: { paidAt: 'desc' },
-            take: 1,
             include: { receipt: true },
           },
         },
