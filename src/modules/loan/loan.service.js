@@ -347,22 +347,86 @@ async function closeLoan(id, remarks) {
   });
 }
 
+function allocateSettlementParts(amountToSettle, paymentMethod, splitState) {
+  const amt = round2(amountToSettle);
+  if (amt <= 0) return [];
+
+  if (paymentMethod !== 'SPLIT') {
+    return [{ method: paymentMethod, amount: amt }];
+  }
+
+  const parts = [];
+  let rem = amt;
+
+  if (splitState.cashPool > 0) {
+    const takeCash = round2(Math.min(rem, splitState.cashPool));
+    if (takeCash > 0) {
+      parts.push({ method: 'CASH', amount: takeCash });
+      splitState.cashPool = round2(splitState.cashPool - takeCash);
+      rem = round2(rem - takeCash);
+    }
+  }
+
+  if (rem > 0 && splitState.accountPool > 0) {
+    const takeAccount = round2(Math.min(rem, splitState.accountPool));
+    if (takeAccount > 0) {
+      parts.push({ method: 'BANK_TRANSFER', amount: takeAccount });
+      splitState.accountPool = round2(splitState.accountPool - takeAccount);
+      rem = round2(rem - takeAccount);
+    }
+  }
+
+  if (rem > 0) {
+    const totalOrig = splitState.origCash + splitState.origAccount;
+    const cashPart = totalOrig > 0 ? round2((rem * splitState.origCash) / totalOrig) : 0;
+    const accPart = round2(rem - cashPart);
+    if (cashPart > 0) parts.push({ method: 'CASH', amount: cashPart });
+    if (accPart > 0) parts.push({ method: 'BANK_TRANSFER', amount: accPart });
+  }
+
+  return parts;
+}
+
 /**
- * Settles all outstanding dues of specified loans via specified payment method
- * (default: BANK_TRANSFER) on the given date (default: today), creates Payment records,
+ * Settles all outstanding dues of specified loans via CASH, BANK_TRANSFER, or SPLIT
+ * (Cash + Account) on the given date (default: today), creates Payment records,
  * and marks the loans as CLOSED.
  */
-async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', paidAt = null, remarks = '' }) {
+async function settleAndCloseLoans({
+  loanIds,
+  paymentMethod = 'BANK_TRANSFER',
+  cashAmount = 0,
+  accountAmount = 0,
+  paidAt = null,
+  remarks = '',
+}) {
   if (!Array.isArray(loanIds) || loanIds.length === 0) {
     throw ApiError.badRequest('At least one loanId is required');
+  }
+
+  if (paymentMethod === 'SPLIT') {
+    const cash = round2(Math.max(0, Number(cashAmount) || 0));
+    const acc = round2(Math.max(0, Number(accountAmount) || 0));
+    if (cash + acc <= 0) {
+      throw ApiError.badRequest('Total payment amount (cash + account) must be greater than zero');
+    }
   }
 
   const effectivePaidAt = paidAt && !isNaN(new Date(paidAt).getTime())
     ? new Date(paidAt)
     : new Date();
 
+  const splitState = {
+    origCash: round2(Math.max(0, Number(cashAmount) || 0)),
+    origAccount: round2(Math.max(0, Number(accountAmount) || 0)),
+    cashPool: round2(Math.max(0, Number(cashAmount) || 0)),
+    accountPool: round2(Math.max(0, Number(accountAmount) || 0)),
+  };
+
   const results = [];
   let totalAmountSettled = 0;
+  let totalCashSettled = 0;
+  let totalAccountSettled = 0;
   let totalDuesSettled = 0;
 
   for (const id of loanIds) {
@@ -376,6 +440,8 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
     if (!loan) continue;
 
     let loanSettledAmount = 0;
+    let loanCashSettled = 0;
+    let loanAccountSettled = 0;
     const unpaidDues = loan.dues.filter((d) => d.status !== 'PAID');
 
     await prisma.$transaction(async (tx) => {
@@ -384,19 +450,37 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
         const totalDueAmt = Number(due.amount);
         const alreadyPaid = Number(due.paidAmount || 0);
         const remainingToPay = Math.max(0, round2(totalDueAmt - alreadyPaid));
+        let duePrimaryMethod = paymentMethod === 'SPLIT'
+          ? (splitState.origCash >= splitState.origAccount ? 'CASH' : 'BANK_TRANSFER')
+          : paymentMethod;
 
         if (remainingToPay > 0) {
-          await tx.payment.create({
-            data: {
-              dueId: due.id,
-              loanId: loan.id,
-              customerId: loan.customerId,
-              amount: remainingToPay,
-              method: paymentMethod,
-              status: 'SUCCESS',
-              paidAt: effectivePaidAt,
-            },
-          });
+          const parts = allocateSettlementParts(remainingToPay, paymentMethod, splitState);
+          let partCash = 0;
+          let partAcc = 0;
+          for (const part of parts) {
+            await tx.payment.create({
+              data: {
+                dueId: due.id,
+                loanId: loan.id,
+                customerId: loan.customerId,
+                amount: part.amount,
+                method: part.method,
+                status: 'SUCCESS',
+                paidAt: effectivePaidAt,
+              },
+            });
+            if (part.method === 'CASH') {
+              loanCashSettled = round2(loanCashSettled + part.amount);
+              partCash = round2(partCash + part.amount);
+            } else {
+              loanAccountSettled = round2(loanAccountSettled + part.amount);
+              partAcc = round2(partAcc + part.amount);
+            }
+          }
+          if (paymentMethod === 'SPLIT') {
+            duePrimaryMethod = partCash >= partAcc ? 'CASH' : 'BANK_TRANSFER';
+          }
           loanSettledAmount = round2(loanSettledAmount + remainingToPay);
           totalDuesSettled += 1;
         }
@@ -405,7 +489,7 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
           status: 'PAID',
           paidDate: effectivePaidAt,
           paidAmount: totalDueAmt,
-          paymentMethod: paymentMethod,
+          paymentMethod: duePrimaryMethod,
         };
         if (remarks) {
           dueUpdateData.remarks = remarks;
@@ -423,17 +507,22 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
         const totalColl = Number(loan.totalCollection || 0);
         const remainingPrincipal = Math.max(0, round2(principal - totalColl));
         if (remainingPrincipal > 0) {
-          await tx.payment.create({
-            data: {
-              dueId: unpaidDues[0]?.id || null,
-              loanId: loan.id,
-              customerId: loan.customerId,
-              amount: remainingPrincipal,
-              method: paymentMethod,
-              status: 'SUCCESS',
-              paidAt: effectivePaidAt,
-            },
-          });
+          const parts = allocateSettlementParts(remainingPrincipal, paymentMethod, splitState);
+          for (const part of parts) {
+            await tx.payment.create({
+              data: {
+                dueId: unpaidDues[0]?.id || null,
+                loanId: loan.id,
+                customerId: loan.customerId,
+                amount: part.amount,
+                method: part.method,
+                status: 'SUCCESS',
+                paidAt: effectivePaidAt,
+              },
+            });
+            if (part.method === 'CASH') loanCashSettled = round2(loanCashSettled + part.amount);
+            else loanAccountSettled = round2(loanAccountSettled + part.amount);
+          }
           loanSettledAmount = round2(loanSettledAmount + remainingPrincipal);
         }
       }
@@ -451,11 +540,15 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
     });
 
     totalAmountSettled = round2(totalAmountSettled + loanSettledAmount);
+    totalCashSettled = round2(totalCashSettled + loanCashSettled);
+    totalAccountSettled = round2(totalAccountSettled + loanAccountSettled);
     results.push({
       loanId: loan.id,
       loanNumber: loan.loanNumber,
       customerName: loan.customer?.name,
       settledAmount: loanSettledAmount,
+      cashSettled: loanCashSettled,
+      accountSettled: loanAccountSettled,
       status: 'CLOSED',
     });
   }
@@ -463,7 +556,10 @@ async function settleAndCloseLoans({ loanIds, paymentMethod = 'BANK_TRANSFER', p
   return {
     closedCount: results.length,
     totalAmountSettled,
+    totalCashSettled,
+    totalAccountSettled,
     totalDuesSettled,
+    paymentMethod,
     paidAt: effectivePaidAt,
     loans: results,
   };

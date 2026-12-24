@@ -56,10 +56,19 @@ async function closeLoan(req, res, next) {
 
 async function batchCloseLoans(req, res, next) {
   try {
-    const { loanIds, paymentMethod = 'BANK_TRANSFER', paidAt, remarks } = req.body;
+    const {
+      loanIds,
+      paymentMethod = 'BANK_TRANSFER',
+      cashAmount,
+      accountAmount,
+      paidAt,
+      remarks,
+    } = req.body;
     const result = await loanService.settleAndCloseLoans({
       loanIds,
       paymentMethod,
+      cashAmount,
+      accountAmount,
       paidAt,
       remarks,
     });
@@ -67,6 +76,9 @@ async function batchCloseLoans(req, res, next) {
       await req.audit('BATCH_CLOSE_LOANS', 'Loan', null, {
         closedCount: result.closedCount,
         totalAmountSettled: result.totalAmountSettled,
+        paymentMethod,
+        totalCashSettled: result.totalCashSettled,
+        totalAccountSettled: result.totalAccountSettled,
         paidAt: result.paidAt ?? null,
       });
     }

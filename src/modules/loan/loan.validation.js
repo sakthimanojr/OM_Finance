@@ -64,9 +64,21 @@ const closeLoan = {
 const batchCloseLoans = {
   body: Joi.object({
     loanIds: Joi.array().items(Joi.string().required()).min(1).required(),
-    paymentMethod: Joi.string().valid('BANK_TRANSFER', 'CASH', 'UPI', 'ONLINE').default('BANK_TRANSFER'),
+    paymentMethod: Joi.string()
+      .valid('BANK_TRANSFER', 'CASH', 'UPI', 'ONLINE', 'SPLIT')
+      .default('BANK_TRANSFER'),
+    cashAmount: Joi.number().min(0).optional(),
+    accountAmount: Joi.number().min(0).optional(),
     paidAt: Joi.date().optional(),
     remarks: Joi.string().allow('', null).optional(),
+  }).custom((val, helpers) => {
+    if (val.paymentMethod === 'SPLIT') {
+      const total = (Number(val.cashAmount) || 0) + (Number(val.accountAmount) || 0);
+      if (total <= 0) {
+        return helpers.message('Total payment amount (cash + account) must be greater than zero for SPLIT');
+      }
+    }
+    return val;
   }),
 };
 
