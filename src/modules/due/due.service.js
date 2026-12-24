@@ -2,7 +2,17 @@ const prisma = require('../../config/database');
 const ApiError = require('../../utils/apiError');
 const dateHelper = require('../../utils/dateHelper');
 
-function applyDueLoanBorrower(due) {
+function applyDueLoanBorrower(due, startOfDay = dateHelper.startOfISTDay()) {
+  if (
+    due &&
+    due.status === 'PENDING' &&
+    due.dueDate &&
+    due.loan?.type !== 'HIGH_VALUE' &&
+    !['CLOSED', 'COMPLETED'].includes(due.loan?.status) &&
+    new Date(due.dueDate) < startOfDay
+  ) {
+    due.status = 'MISSED';
+  }
   if (due?.loan?.customer) {
     if (due.loan.borrowerName) due.loan.customer.name = due.loan.borrowerName;
     if (due.loan.borrowerPhone) due.loan.customer.phone = due.loan.borrowerPhone;
@@ -59,14 +69,22 @@ async function getOverdue() {
     where: {
       OR: [
         { status: 'MISSED' },
-        { status: 'PENDING', dueDate: { lt: startOfDay } },
+        { status: 'PENDING', dueDate: { lt: startOfDay }, loan: { type: { not: 'HIGH_VALUE' } } },
       ],
       loan: { status: { notIn: ['CLOSED', 'COMPLETED'] } },
     },
     include: { loan: { include: { customer: true } } },
     orderBy: { loan: { loanNumber: 'asc' } },
   });
-  return dues.map(applyDueLoanBorrower);
+  const staleIds = dues
+    .filter((d) => d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
+    .map((d) => d.id);
+  if (staleIds.length > 0 && typeof prisma.due?.updateMany === 'function') {
+    Promise.resolve(
+      prisma.due.updateMany({ where: { id: { in: staleIds } }, data: { status: 'MISSED' } })
+    ).catch(() => {});
+  }
+  return dues.map((d) => applyDueLoanBorrower(d, startOfDay));
 }
 
 async function getDueById(id) {

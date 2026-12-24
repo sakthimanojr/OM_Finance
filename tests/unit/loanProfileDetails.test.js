@@ -81,4 +81,41 @@ describe('Loan Profile Details & Decryption', () => {
     expect(loan.customer.panEncrypted).toBeUndefined();
     expect(loan.dues[0].payments).toHaveLength(2);
   });
+
+  test('getLoanById dynamically heals past-due PENDING dues to MISSED and updates loan status to OVERDUE', async () => {
+    const yesterday = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+    const nextWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+    prisma.loan.findUnique.mockResolvedValueOnce({
+      id: 'loan-heal-1',
+      customerId: 'cust-1',
+      loanNumber: 'LN-101',
+      type: 'WEEKLY',
+      principal: 10000,
+      interestRate: 10,
+      agreementFee: 0,
+      disbursedAmount: 9000,
+      totalCollection: 0,
+      startDate: new Date(Date.now() - 15 * 24 * 60 * 60 * 1000),
+      status: 'ACTIVE',
+      customer: { id: 'cust-1', name: 'Test', phone: '9999999999' },
+      dues: [
+        { id: 'd1', dueNumber: 1, dueDate: yesterday, amount: 1000, paidAmount: 0, status: 'MISSED', payments: [] },
+        { id: 'd2', dueNumber: 2, dueDate: yesterday, amount: 1000, paidAmount: 0, status: 'PENDING', payments: [] },
+        { id: 'd3', dueNumber: 3, dueDate: nextWeek, amount: 1000, paidAmount: 0, status: 'PENDING', payments: [] },
+      ],
+    });
+    prisma.due.updateMany.mockResolvedValue({ count: 1 });
+    prisma.loan.update.mockResolvedValue({});
+
+    const loan = await loanService.getLoanById('loan-heal-1');
+
+    expect(loan.dues[1].status).toBe('MISSED');
+    expect(loan.dues[2].status).toBe('PENDING');
+    expect(loan.status).toBe('OVERDUE');
+    expect(prisma.due.updateMany).toHaveBeenCalledWith({
+      where: { id: { in: ['d2'] } },
+      data: { status: 'MISSED' },
+    });
+  });
 });

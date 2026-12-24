@@ -2,6 +2,7 @@ const bcrypt = require('bcryptjs');
 const prisma = require('../../config/database');
 const ApiError = require('../../utils/apiError');
 const { encrypt, decrypt, maskAadhaar } = require('../../utils/encryption');
+const dateHelper = require('../../utils/dateHelper');
 
 function safeDecrypt(val) {
   if (!val) return null;
@@ -62,8 +63,7 @@ function sanitizeCustomer(customer) {
   const { aadhaarEncrypted, panEncrypted, loans, ...rest } = customer;
   const loansList = Array.isArray(loans) ? loans : [];
 
-  const now = new Date();
-  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfDay = dateHelper.startOfISTDay();
 
   // Dynamically correct loan statuses based on real dues
   const correctedLoans = loansList.map((loan) => {
@@ -187,8 +187,7 @@ async function listCustomers({ search, status, page, limit }) {
     orderBy: { createdAt: 'desc' },
   });
 
-  const now = new Date();
-  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfDay = dateHelper.startOfISTDay();
 
   const mapped = [];
   for (const loan of loans) {

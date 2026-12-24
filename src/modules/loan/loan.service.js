@@ -22,6 +22,67 @@ function normalizeLoanNumber(val) {
   return String(val || '').replace(/[\s-]+/g, '').toLowerCase();
 }
 
+function syncLoanDuesAndStatus(loan, startOfDay = dateHelper.startOfISTDay()) {
+  if (!loan || ['CLOSED', 'COMPLETED'].includes(loan.status) || !Array.isArray(loan.dues)) {
+    return loan;
+  }
+
+  const isHighValue = loan.type === 'HIGH_VALUE';
+  if (!isHighValue) {
+    const toMissedIds = [];
+    const toPendingIds = [];
+
+    for (const d of loan.dues) {
+      const dueDate = new Date(d.dueDate);
+      if (d.status === 'PENDING' && dueDate < startOfDay) {
+        d.status = 'MISSED';
+        if (d.id) toMissedIds.push(d.id);
+      } else if (d.status === 'MISSED' && Number(d.paidAmount || 0) <= 0 && dueDate >= startOfDay) {
+        d.status = 'PENDING';
+        if (d.id) toPendingIds.push(d.id);
+      }
+    }
+
+    if (toMissedIds.length > 0 && typeof prisma.due?.updateMany === 'function') {
+      Promise.resolve(
+        prisma.due.updateMany({ where: { id: { in: toMissedIds } }, data: { status: 'MISSED' } })
+      ).catch(() => {});
+    }
+    if (toPendingIds.length > 0 && typeof prisma.due?.updateMany === 'function') {
+      Promise.resolve(
+        prisma.due.updateMany({ where: { id: { in: toPendingIds } }, data: { status: 'PENDING' } })
+      ).catch(() => {});
+    }
+  }
+
+  const hasOverdueDues = isHighValue
+    ? loan.dues.some((d) => d.status === 'MISSED')
+    : loan.dues.some(
+        (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
+      );
+  const allPaid = !isHighValue && loan.dues.length > 0 && loan.dues.every((d) => d.status === 'PAID');
+
+  let correctStatus = loan.status;
+  if (allPaid) {
+    correctStatus = 'COMPLETED';
+  } else if (hasOverdueDues) {
+    correctStatus = 'OVERDUE';
+  } else {
+    correctStatus = 'ACTIVE';
+  }
+
+  if (correctStatus !== loan.status) {
+    loan.status = correctStatus;
+    if (typeof prisma.loan?.update === 'function') {
+      Promise.resolve(
+        prisma.loan.update({ where: { id: loan.id }, data: { status: correctStatus } })
+      ).catch(() => {});
+    }
+  }
+
+  return loan;
+}
+
 function applyLoanBorrower(loan) {
   if (!loan) return loan;
   if (loan.customer) {
@@ -239,32 +300,8 @@ async function getLoanById(id) {
   });
   if (!loan) throw ApiError.notFound('Loan not found');
 
-  // Verify and self-heal loan status based on actual dues
-  if (!['CLOSED', 'COMPLETED'].includes(loan.status) && Array.isArray(loan.dues)) {
-    const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const isHighValue = loan.type === 'HIGH_VALUE';
-    const hasOverdueDues = isHighValue
-      ? loan.dues.some((d) => d.status === 'MISSED')
-      : loan.dues.some(
-          (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
-        );
-    const allPaid = !isHighValue && loan.dues.length > 0 && loan.dues.every((d) => d.status === 'PAID');
-
-    let correctStatus = loan.status;
-    if (allPaid) {
-      correctStatus = 'COMPLETED';
-    } else if (hasOverdueDues) {
-      correctStatus = 'OVERDUE';
-    } else {
-      correctStatus = 'ACTIVE';
-    }
-
-    if (correctStatus !== loan.status) {
-      loan.status = correctStatus;
-      prisma.loan.update({ where: { id: loan.id }, data: { status: correctStatus } }).catch(() => {});
-    }
-  }
+  // Verify and self-heal overdue dues and loan status dynamically
+  syncLoanDuesAndStatus(loan);
 
   return applyLoanBorrower(loan);
 }
@@ -302,33 +339,10 @@ async function listLoans({ customerId, status, type, page, limit }) {
     prisma.loan.count({ where }),
   ]);
 
-  const now = new Date();
-  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfDay = dateHelper.startOfISTDay();
 
   for (const loan of items) {
-    if (!['CLOSED', 'COMPLETED'].includes(loan.status) && Array.isArray(loan.dues)) {
-      const isHighValue = loan.type === 'HIGH_VALUE';
-      const hasOverdueDues = isHighValue
-        ? loan.dues.some((d) => d.status === 'MISSED')
-        : loan.dues.some(
-            (d) => d.status === 'MISSED' || (d.status === 'PENDING' && new Date(d.dueDate) < startOfDay)
-          );
-      const allPaid = !isHighValue && loan.dues.length > 0 && loan.dues.every((d) => d.status === 'PAID');
-
-      let correctStatus = loan.status;
-      if (allPaid) {
-        correctStatus = 'COMPLETED';
-      } else if (hasOverdueDues) {
-        correctStatus = 'OVERDUE';
-      } else {
-        correctStatus = 'ACTIVE';
-      }
-
-      if (correctStatus !== loan.status) {
-        loan.status = correctStatus;
-        prisma.loan.update({ where: { id: loan.id }, data: { status: correctStatus } }).catch(() => {});
-      }
-    }
+    syncLoanDuesAndStatus(loan, startOfDay);
     applyLoanBorrower(loan);
   }
 
